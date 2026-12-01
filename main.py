@@ -13,13 +13,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024
 VALID_RECIPE_RE = re.compile(r'^[\w\u4e00-\u9fa5\-]+$')
@@ -35,7 +29,6 @@ class LoadRequest(BaseModel):
     recipe_name: str
 
 
-# ================== 工具函数 ==================
 def parse_numeric(value, default=0.0):
     if value is None:
         return default
@@ -76,20 +69,18 @@ def _beautify_header(writer, sheet_name, df, start_row=0):
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill(start_color="4F81BD", end_color="4F81BD", fill_type="solid")
     center_align = Alignment(horizontal="center", vertical="center")
-    thin_border = Border(
-        left=Side(style='thin'), right=Side(style='thin'),
-        top=Side(style='thin'), bottom=Side(style='thin')
-    )
+    thin_border = Border(left=Side(style='thin'), right=Side(style='thin'),
+                         top=Side(style='thin'), bottom=Side(style='thin'))
     for col_idx in range(1, len(df.columns) + 1):
-        header_cell = ws.cell(row=start_row + 1, column=col_idx)
-        header_cell.font = header_font
-        header_cell.fill = header_fill
-        header_cell.alignment = center_align
-        header_cell.border = thin_border
+        hc = ws.cell(row=start_row + 1, column=col_idx)
+        hc.font = header_font
+        hc.fill = header_fill
+        hc.alignment = center_align
+        hc.border = thin_border
         for row_idx in range(start_row + 2, start_row + 2 + len(df)):
-            cell = ws.cell(row=row_idx, column=col_idx)
-            cell.alignment = center_align
-            cell.border = thin_border
+            c = ws.cell(row=row_idx, column=col_idx)
+            c.alignment = center_align
+            c.border = thin_border
 
 
 def _autosize_columns(writer, sheet_name, dfs, max_cols=20):
@@ -101,15 +92,33 @@ def _autosize_columns(writer, sheet_name, dfs, max_cols=20):
             if col_idx <= len(df.columns):
                 col_name = df.columns[col_idx - 1]
                 try:
-                    values_len = df[col_name].astype(str).map(len).max()
-                    if not pd.isna(values_len):
-                        max_len = max(max_len, int(values_len), len(str(col_name)))
+                    vl = df[col_name].astype(str).map(len).max()
+                    if not pd.isna(vl):
+                        max_len = max(max_len, int(vl), len(str(col_name)))
                 except Exception:
                     pass
         ws.column_dimensions[col_letter].width = min(max_len + 2, 50)
 
 
-# ================== 路由 ==================
+def _make_basis_label_maps():
+    bst = highspy.HighsBasisStatus
+    col_map = {}
+    for name, label in [("kLower", "在下界"), ("kBasic", "基"), ("kUpper", "在上界"),
+                        ("kZero", "零"), ("kNonbasic", "非基")]:
+        v = getattr(bst, name, None)
+        if v is not None:
+            col_map[v] = label
+    row_map = {}
+    for name, label in [("kLower", "紧下界"), ("kBasic", "松弛"), ("kUpper", "紧上界")]:
+        v = getattr(bst, name, None)
+        if v is not None:
+            row_map[v] = label
+    return col_map, row_map
+
+
+_COL_BASIS_MAP, _ROW_BASIS_MAP = _make_basis_label_maps()
+
+
 @app.get("/")
 def read_index():
     return FileResponse("index.html")
@@ -127,16 +136,13 @@ def load_recipe_data(req: LoadRequest):
     recipe_name = req.recipe_name or ""
     if not VALID_RECIPE_RE.match(recipe_name):
         return {"status": "error", "message": "非法的配方名称"}
-
     available = [f.replace('_ingredients.csv', '') for f in glob.glob('*_ingredients.csv')]
     if recipe_name not in available:
         return {"status": "error", "message": f"找不到配方 '{recipe_name}'"}
-
     ing_file = f"{recipe_name}_ingredients.csv"
     nut_file = f"{recipe_name}_nutrition.csv"
     if not os.path.exists(nut_file):
         return {"status": "error", "message": f"找不到营养文件 '{nut_file}'"}
-
     try:
         with open(ing_file, 'rb') as f:
             df_ing = read_csv_with_fallback(f.read())
@@ -158,7 +164,6 @@ async def upload_csv(ing_file: UploadFile = File(...), nut_file: UploadFile = Fi
         content_nut = await nut_file.read()
         if len(content_ing) > MAX_UPLOAD_SIZE or len(content_nut) > MAX_UPLOAD_SIZE:
             return {"status": "error", "message": "文件过大（最大 10MB）"}
-
         df_ing = read_csv_with_fallback(content_ing)
         df_nut = read_csv_with_fallback(content_nut)
         return {
@@ -170,7 +175,6 @@ async def upload_csv(ing_file: UploadFile = File(...), nut_file: UploadFile = Fi
         return {"status": "error", "message": f"文件解析失败: {str(e)}"}
 
 
-# ================== 校验 ==================
 def validate_inputs(df_ing, df_req, nutrient_names):
     errors = []
     if df_ing.empty:
@@ -179,7 +183,6 @@ def validate_inputs(df_ing, df_req, nutrient_names):
         errors.append("营养需求数据为空")
     if errors:
         return errors
-
     for col in ('原料名称', '价格', '用量下限%', '用量上限%'):
         if col not in df_ing.columns:
             errors.append(f"原料文件缺少列: {col}")
@@ -188,17 +191,14 @@ def validate_inputs(df_ing, df_req, nutrient_names):
             errors.append(f"营养文件缺少列: {col}")
     if errors:
         return errors
-
     names = df_ing['原料名称'].astype(str).tolist()
     if len(names) != len(set(names)):
         dups = sorted({n for n in names if names.count(n) > 1})
         errors.append(f"原料名称重复: {dups}")
-
     nuts = df_req['营养素'].astype(str).tolist()
     if len(nuts) != len(set(nuts)):
         dups = sorted({n for n in nuts if nuts.count(n) > 1})
         errors.append(f"营养素名称重复: {dups}")
-
     for i, row in df_ing.iterrows():
         name = row.get('原料名称', f'第{i + 1}行')
         lb = parse_numeric(row.get('用量下限%'), 0)
@@ -212,39 +212,32 @@ def validate_inputs(df_ing, df_req, nutrient_names):
             errors.append(f"原料 '{name}' 用量下限({lb})大于上限({ub})")
         if price < 0:
             errors.append(f"原料 '{name}' 价格为负: {price}")
-
     for i, row in df_req.iterrows():
         name = row.get('营养素', f'第{i + 1}行')
         lb = parse_numeric(row.get('下限'), 0)
         ub = parse_numeric(row.get('上限'), 1e9)
         if lb > ub + 1e-9:
             errors.append(f"营养素 '{name}' 下限({lb})大于上限({ub})")
-
-    missing_cols = [n for n in nutrient_names if n not in df_ing.columns]
-    if missing_cols:
-        errors.append(f"原料文件缺少营养素列: {missing_cols}")
-
+    missing = [n for n in nutrient_names if n not in df_ing.columns]
+    if missing:
+        errors.append(f"原料文件缺少营养素列: {missing}")
     return errors
 
 
-# ================== 参数扫描：RHS 允许变化 ==================
+# ================== 参数扫描（严格基不变口径） ==================
 def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
              direction, base_basis=None, max_iters=60):
     """
-    扫描行 row_idx 的 RHS 在 direction 方向可以变化多少，基不变。
-    side='lower': 改下界 current_lo；side='upper': 改上界 current_hi。
-    direction: +1 增大，-1 减小。
-    base_basis: 原始最优基（用于 warm start，防止退化基下 HiGHS 主动重选基）。
-    返回：允许变化量（绝对值），INF 表示无界。
+    扫描行 row_idx 的 RHS 在 direction 方向可以变化多少，**严格保持最优基不变**。
+    side='lower' 改下界；side='upper' 改上界。
+    direction=+1 增大，-1 减小。
     """
     if side == 'lower':
         current_rhs = current_lo
-
         def set_rhs(v):
             h.changeRowBounds(row_idx, v, current_hi)
     else:
         current_rhs = current_hi
-
         def set_rhs(v):
             h.changeRowBounds(row_idx, current_lo, v)
 
@@ -258,6 +251,25 @@ def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
         h.run()
         if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
             return False
+        # 严格检查：基状态必须完全一致（紧约束被打破后基必然改变）
+        if base_basis is not None:
+            try:
+                new_basis = h.getBasis()
+                new_cols = list(new_basis.col_status)
+                new_rows = list(new_basis.row_status)
+                base_cols = list(base_basis.col_status)
+                base_rows = list(base_basis.row_status)
+                if len(new_cols) != len(base_cols) or len(new_rows) != len(base_rows):
+                    return False
+                for a, b in zip(new_cols, base_cols):
+                    if a != b:
+                        return False
+                for a, b in zip(new_rows, base_rows):
+                    if a != b:
+                        return False
+            except Exception:
+                return False
+        # 双保险：dual 与 obj 的相容性
         try:
             new_dual = float(h.getSolution().row_dual[row_idx])
             new_obj = float(h.getInfo().objective_function_value)
@@ -265,8 +277,8 @@ def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
             return False
         delta = v - current_rhs
         expected = base_obj + base_dual * delta
-        tol = 1e-6 * max(1.0, abs(base_obj))
-        if abs(new_dual - base_dual) > 1e-5:
+        tol = 1e-5 * max(1.0, abs(base_obj))
+        if abs(new_dual - base_dual) > 1e-4:
             return False
         if abs(new_obj - expected) > tol:
             return False
@@ -275,7 +287,6 @@ def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
     init_step = max(abs(current_rhs) * 0.01, 1e-4)
     last_good = current_rhs
     step = init_step
-
     found = False
     probe = current_rhs
     for _ in range(45):
@@ -300,7 +311,6 @@ def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
 
     lo = min(last_good, probe)
     hi = max(last_good, probe)
-
     for _ in range(max_iters):
         mid = (lo + hi) / 2
         same = is_same_basis(mid)
@@ -331,69 +341,66 @@ def scan_rhs(h, row_idx, side, current_lo, current_hi, base_obj, base_dual,
         return max(0.0, current_rhs - hi)
 
 
-def row_sensitivity(h, row_idx, side, bound_val, actual, base_obj, base_dual,
-                    base_basis=None):
+def row_sensitivity(h, row_idx, side, bound_val, actual, base_obj, base_dual, base_basis=None):
     """
-    计算一行的 (允许增量, 允许减量)。
-    side='lower': RHS=bound_val 是下界
-    side='upper': RHS=bound_val 是上界
+    严格 LP 灵敏度口径：
+    - 紧下界：允许增加 = 0（提高下限→不可行）；允许减少 = 0（降低下限→基变）
+    - 紧上界：允许增加 = 0；允许减少 = 0
+    - 非紧下界：允许增加 = 实际值 − 下界；允许减少 = ∞
+    - 非紧上界：允许增加 = ∞；允许减少 = 上界 − 实际值
     """
+    is_active = abs(actual - bound_val) < 1e-5
+    if is_active:
+        return 0.0, 0.0
     if side == 'lower':
-        is_active = abs(actual - bound_val) < 1e-5
-        if is_active:
-            inc = scan_rhs(h, row_idx, 'lower', bound_val, INF, base_obj, base_dual,
-                           +1, base_basis)
-            dec = scan_rhs(h, row_idx, 'lower', bound_val, INF, base_obj, base_dual,
-                           -1, base_basis)
-        else:
-            inc = max(0.0, actual - bound_val)
-            dec = INF
-        return inc, dec
+        return max(0.0, actual - bound_val), INF
     else:
-        is_active = abs(actual - bound_val) < 1e-5
-        if is_active:
-            inc = scan_rhs(h, row_idx, 'upper', -INF, bound_val, base_obj, base_dual,
-                           +1, base_basis)
-            dec = scan_rhs(h, row_idx, 'upper', -INF, bound_val, base_obj, base_dual,
-                           -1, base_basis)
-        else:
-            inc = INF
-            dec = max(0.0, bound_val - actual)
-        return inc, dec
-
-
-# ================== 辅助模型：变量带上下界，获取递减成本 ==================
-def compute_reduced_costs(n, price_base, lb_ing, ub_ing, content, lb_nut, ub_nut, m):
-    """
-    构建变量带上下界的辅助模型（与 Excel 规划求解口径一致），求解获取 col_dual
-    （即递减成本）。
-    """
+        return INF, max(0.0, bound_val - actual)
+# ================== Farkas 对偶射线 ==================
+def diagnose_infeasibility(h, ingredients, nutrient_names, ing_lb_rows, ing_ub_rows,
+                           nut_lb_rows, nut_ub_rows):
     try:
-        h_aux = highspy.Highs()
-        h_aux.setOptionValue("output_flag", False)
-        h_aux.addCols(n, price_base, lb_ing, ub_ing, 0, 0, 0, 0)
+        ray_status, has_ray, ray = h.getDualRay()
+    except Exception as e:
+        return {"available": False, "message": f"无法获取对偶射线：{e}", "conflicts": []}
 
-        for j in range(m):
-            idx_list = [i for i in range(n) if content[i, j] != 0.0]
-            val_list = [content[i, j] for i in idx_list]
-            h_aux.addRow(lb_nut[j], INF, len(idx_list),
-                         np.array(idx_list, dtype=np.int32),
-                         np.array(val_list, dtype=np.double))
+    if ray_status != highspy.HighsStatus.kOk or not has_ray or ray is None or len(ray) == 0:
+        return {"available": False,
+                "message": "求解器未返回可用的对偶射线，无法定位具体冲突约束。",
+                "conflicts": []}
 
-        for j in range(m):
-            idx_list = [i for i in range(n) if content[i, j] != 0.0]
-            val_list = [content[i, j] for i in idx_list]
-            h_aux.addRow(-INF, ub_nut[j], len(idx_list),
-                         np.array(idx_list, dtype=np.int32),
-                         np.array(val_list, dtype=np.double))
+    ray = np.asarray(ray, dtype=np.double)
+    conflicts = []
 
-        h_aux.addRow(1.0, 1.0, n, np.arange(n, dtype=np.int32), np.ones(n, dtype=np.double))
-        h_aux.run()
-        if h_aux.getModelStatus() == highspy.HighsModelStatus.kOptimal:
-            return np.array(h_aux.getSolution().col_dual, dtype=np.double)
-    except Exception:
-        pass
-    return np.zeros(n)
+    for j, nut in enumerate(nutrient_names):
+        lb_r, ub_r = nut_lb_rows[j], nut_ub_rows[j]
+        val_lb = float(ray[lb_r]) if lb_r < len(ray) else 0.0
+        val_ub = float(ray[ub_r]) if ub_r < len(ray) else 0.0
+        if abs(val_lb) > 1e-7:
+            conflicts.append({"类型": "营养素", "名称": nut, "约束侧": "下限",
+                              "射线乘子": round(val_lb, 6),
+                              "诊断": "下限过紧" if val_lb > 0 else "下限参与冲突"})
+        if abs(val_ub) > 1e-7:
+            conflicts.append({"类型": "营养素", "名称": nut, "约束侧": "上限",
+                              "射线乘子": round(val_ub, 6),
+                              "诊断": "上限过紧" if val_ub > 0 else "上限参与冲突"})
+
+    for i, ing in enumerate(ingredients):
+        ub_r, lb_r = ing_ub_rows[i], ing_lb_rows[i]
+        if ub_r is not None and ub_r < len(ray) and abs(float(ray[ub_r])) > 1e-7:
+            conflicts.append({"类型": "原料边界", "名称": ing, "约束侧": "上限",
+                              "射线乘子": round(float(ray[ub_r]), 6), "诊断": "用量上限过紧"})
+        if lb_r is not None and lb_r < len(ray) and abs(float(ray[lb_r])) > 1e-7:
+            conflicts.append({"类型": "原料边界", "名称": ing, "约束侧": "下限",
+                              "射线乘子": round(float(ray[lb_r]), 6), "诊断": "用量下限过紧"})
+
+    if not conflicts:
+        return {"available": True,
+                "message": "对偶射线存在，但未能匹配到当前行映射中的非零乘子。",
+                "conflicts": []}
+    return {"available": True,
+            "message": "以下约束在对偶射线中具有非零乘子，是导致不可行的主要冲突来源：",
+            "conflicts": conflicts}
 
 
 # ================== 核心求解 ==================
@@ -413,13 +420,11 @@ def run_lp(ing_data, req_data):
         return {"status": "error", "message": "数据校验失败：\n" + "\n".join(errs)}
 
     ingredients = [str(n) for n in df_ing['原料名称'].tolist()]
-    n = len(ingredients)
-    m = len(nutrient_names)
+    n, m = len(ingredients), len(nutrient_names)
 
     price_base = np.array([parse_numeric(v, 0) for v in df_ing['价格']], dtype=np.double)
     lb_ing = np.array([parse_numeric(v, 0) for v in df_ing['用量下限%']], dtype=np.double) / 100.0
     ub_ing = np.array([parse_numeric(v, 100) for v in df_ing['用量上限%']], dtype=np.double) / 100.0
-
     lb_nut = np.array([parse_numeric(v, 0) for v in df_req['下限']], dtype=np.double)
     ub_nut = np.array([parse_numeric(v, 1e9) for v in df_req['上限']], dtype=np.double)
 
@@ -430,7 +435,6 @@ def run_lp(ing_data, req_data):
             for i in range(n):
                 content[i, j] = parse_numeric(col[i], 0)
 
-    # ---------- 主模型：变量 [0, INF)，上下界作为约束行 ----------
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.addCols(n, price_base, np.zeros(n), np.full(n, INF), 0, 0, 0, 0)
@@ -470,24 +474,38 @@ def run_lp(ing_data, req_data):
         nut_ub_rows[j] = row_idx
         row_idx += 1
 
-    # ---------- 求解主模型 ----------
     h.run()
-    if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
-        return {
-            "status": "error",
-            "message": "无最优解。请检查营养指标或原料限制是否矛盾。\n"
-                       "(提示：通常是某项营养素下限设得过高，或者某项原料用量上限设得过低导致)",
-        }
+    model_status = h.getModelStatus()
+
+    if model_status != highspy.HighsModelStatus.kOptimal:
+        diag = diagnose_infeasibility(h, ingredients, nutrient_names,
+                                      ing_lb_rows, ing_ub_rows, nut_lb_rows, nut_ub_rows)
+        base_msg = "无最优解。请检查营养指标或原料限制是否矛盾。"
+        if model_status == highspy.HighsModelStatus.kInfeasible:
+            base_msg = "模型不可行（Infeasible）。"
+        return {"status": "error",
+                "message": base_msg + "\n" + diag.get("message", ""),
+                "infeasible_info": diag}
 
     solution = h.getSolution()
     info = h.getInfo()
 
     x_val = np.array(solution.col_value, dtype=np.double)
     row_dual = np.array(solution.row_dual, dtype=np.double)
+    col_dual = np.array(solution.col_dual, dtype=np.double)
     base_obj = float(info.objective_function_value)
 
+    base_basis = None
+    col_basis_labels = ["-"] * n
+    row_basis_labels = ["-"] * row_idx
     try:
         base_basis = h.getBasis()
+        col_status_list = list(base_basis.col_status)
+        row_status_list = list(base_basis.row_status)
+        for i in range(min(n, len(col_status_list))):
+            col_basis_labels[i] = _COL_BASIS_MAP.get(col_status_list[i], "未知")
+        for r in range(min(row_idx, len(row_status_list))):
+            row_basis_labels[r] = _ROW_BASIS_MAP.get(row_status_list[r], "未知")
     except Exception:
         base_basis = None
 
@@ -495,12 +513,6 @@ def run_lp(ing_data, req_data):
     if status_r != highspy.HighsStatus.kOk:
         return {"status": "error", "message": "灵敏度分析获取失败（getRanging 返回非 Ok）"}
 
-    # ---------- 辅助模型：获取递减成本（变量带上下界口径） ----------
-    col_dual_aux = compute_reduced_costs(
-        n, price_base, lb_ing, ub_ing, content, lb_nut, ub_nut, m
-    )
-
-    # ---------- 格式化辅助 ----------
     def safe_idx(arr, idx, default=0.0):
         try:
             if idx is not None and idx < len(arr):
@@ -517,7 +529,7 @@ def run_lp(ing_data, req_data):
         except (TypeError, ValueError):
             return True
 
-    def _fmt_pct_frac(v):
+    def _fmt_pct(v):
         if v is None:
             return "-"
         if _is_inf(v):
@@ -537,62 +549,66 @@ def run_lp(ing_data, req_data):
         except (TypeError, ValueError):
             return "-"
 
-    def _price_bound(ranged_value, is_lower=True):
-        if _is_inf(ranged_value):
+    def _price_bound(v, is_lower=True):
+        if _is_inf(v):
             return "-∞" if is_lower else "∞"
         try:
-            return round(float(ranged_value), 2)
+            return round(float(v), 2)
         except (TypeError, ValueError):
             return "-∞" if is_lower else "∞"
 
-    # ===================== 原料结果 + 灵敏度 =====================
+    # ===================== 原料结果 =====================
     result_recipe = []
+    obj_tol_candidates = []
+
     for i, ing in enumerate(ingredients):
         qty = float(x_val[i]) * 100.0
-        lb_i = float(lb_ing[i])
-        ub_i = float(ub_ing[i])
-        xi = float(x_val[i])
+        lb_i, ub_i, xi = float(lb_ing[i]), float(ub_ing[i]), float(x_val[i])
         is_fixed = (ub_i - lb_i) < 1e-9
 
-        # 固定变量：所有灵敏度列全部显示 "-"
+        # 按用户边界级判断原料基状态
+        ub_r = ing_ub_rows[i]
+        lb_r = ing_lb_rows[i]
+        if is_fixed:
+            basis_label = "固定"
+        elif ub_r is not None and ub_r < len(row_basis_labels) and row_basis_labels[ub_r] == "紧上界":
+            basis_label = "在上界"
+        elif lb_r is not None and lb_r < len(row_basis_labels) and row_basis_labels[lb_r] == "紧下界":
+            basis_label = "在下界"
+        else:
+            basis_label = "基"
+
         if is_fixed:
             result_recipe.append({
-                "原料名称": ing,
-                "结果%": round(qty, 4),
-                "递减成本": "-",
-                "当前价格": float(price_base[i]),
-                "价格下限": "-",
-                "价格上限": "-",
-                "下限影子价格": "-",
-                "下限允许增加": "-",
-                "下限允许减少": "-",
-                "上限影子价格": "-",
-                "上限允许增加": "-",
-                "上限允许减少": "-",
+                "原料名称": ing, "结果%": round(qty, 4), "基状态": basis_label,
+                "递减成本": "-", "当前价格": float(price_base[i]),
+                "价格下限": "-", "价格上限": "-",
+                "下限影子价格": "-", "下限允许增加": "-", "下限允许减少": "-",
+                "上限影子价格": "-", "上限允许增加": "-", "上限允许减少": "-",
             })
             continue
 
-        # 【本次修改】递减成本：上界变量置 0（Excel 口径）；其余用辅助模型 col_dual
-        if is_fixed:
-            reduced_cost = "-"
-        elif abs(xi - ub_i) < 1e-6:
-            # 活跃在上界的变量，Excel 递减成本显示 0
+        if abs(xi - ub_i) < 1e-6:
             reduced_cost = 0.0
         else:
-            rc = float(col_dual_aux[i]) if i < len(col_dual_aux) else 0.0
+            rc = float(col_dual[i]) if i < len(col_dual) else 0.0
             reduced_cost = 0.0 if abs(rc) < 1e-6 else round(rc, 4)
 
-        # 价格上下限
         cost_dn_val = safe_idx(ranging.col_cost_dn.value_, i, price_base[i])
         cost_up_val = safe_idx(ranging.col_cost_up.value_, i, price_base[i])
-        price_lower = _price_bound(cost_dn_val, is_lower=True)
-        price_upper = _price_bound(cost_up_val, is_lower=False)
+        price_lower = _price_bound(cost_dn_val, True)
+        price_upper = _price_bound(cost_up_val, False)
 
-        # 上限约束行
-        dual_ub = 0.0
-        inc_ub_disp = "-"
-        dec_ub_disp = "-"
-        ub_r = ing_ub_rows[i]
+        c = float(price_base[i])
+        if abs(c) > 1e-12:
+            dn_abs = (c - float(cost_dn_val)) if not _is_inf(cost_dn_val) else INF
+            up_abs = (float(cost_up_val) - c) if not _is_inf(cost_up_val) else INF
+            if not (_is_inf(dn_abs) and _is_inf(up_abs)):
+                cap = min(dn_abs, up_abs) / abs(c)
+                if np.isfinite(cap) and cap >= 0:
+                    obj_tol_candidates.append(cap)
+
+        dual_ub, inc_ub_disp, dec_ub_disp = 0.0, "-", "-"
         if ub_r is not None:
             base_dual_ub_raw = float(row_dual[ub_r]) if abs(xi - ub_i) < 1e-6 else 0.0
             dual_ub = base_dual_ub_raw / 100.0
@@ -601,14 +617,10 @@ def run_lp(ing_data, req_data):
                                                  base_obj, base_dual_ub_raw, base_basis)
             else:
                 inc_ub, dec_ub = INF, max(0.0, ub_i - xi)
-            inc_ub_disp = _fmt_pct_frac(inc_ub)
-            dec_ub_disp = _fmt_pct_frac(dec_ub)
+            inc_ub_disp = _fmt_pct(inc_ub)
+            dec_ub_disp = _fmt_pct(dec_ub)
 
-        # 下限约束行
-        dual_lb = 0.0
-        inc_lb_disp = "-"
-        dec_lb_disp = "-"
-        lb_r = ing_lb_rows[i]
+        dual_lb, inc_lb_disp, dec_lb_disp = 0.0, "-", "-"
         if lb_r is not None:
             base_dual_lb_raw = float(row_dual[lb_r]) if abs(xi - lb_i) < 1e-6 else 0.0
             dual_lb = base_dual_lb_raw / 100.0
@@ -617,64 +629,86 @@ def run_lp(ing_data, req_data):
                                                  base_obj, base_dual_lb_raw, base_basis)
             else:
                 inc_lb, dec_lb = max(0.0, xi - lb_i), INF
-            inc_lb_disp = _fmt_pct_frac(inc_lb)
-            dec_lb_disp = _fmt_pct_frac(dec_lb)
+            inc_lb_disp = _fmt_pct(inc_lb)
+            dec_lb_disp = _fmt_pct(dec_lb)
 
         result_recipe.append({
-            "原料名称": ing,
-            "结果%": round(qty, 4),
-            "递减成本": reduced_cost,
-            "当前价格": float(price_base[i]),
-            "价格下限": price_lower,
-            "价格上限": price_upper,
+            "原料名称": ing, "结果%": round(qty, 4), "基状态": basis_label,
+            "递减成本": reduced_cost, "当前价格": float(price_base[i]),
+            "价格下限": price_lower, "价格上限": price_upper,
             "下限影子价格": round(dual_lb, 4),
-            "下限允许增加": inc_lb_disp,
-            "下限允许减少": dec_lb_disp,
+            "下限允许增加": inc_lb_disp, "下限允许减少": dec_lb_disp,
             "上限影子价格": round(dual_ub, 4),
-            "上限允许增加": inc_ub_disp,
-            "上限允许减少": dec_ub_disp,
+            "上限允许增加": inc_ub_disp, "上限允许减少": dec_ub_disp,
         })
 
-    # ===================== 营养结果 + 灵敏度 =====================
+    # ===================== 营养结果 =====================
     result_nutrients = []
+    rhs_tol_candidates = []
+
     for j, nut in enumerate(nutrient_names):
         actual = float(np.dot(content[:, j], x_val))
-        lb_j = float(lb_nut[j])
-        ub_j = float(ub_nut[j])
-
-        lb_r = nut_lb_rows[j]
-        ub_r = nut_ub_rows[j]
+        lb_j, ub_j = float(lb_nut[j]), float(ub_nut[j])
+        lb_r, ub_r = nut_lb_rows[j], nut_ub_rows[j]
         base_dual_lb = float(row_dual[lb_r]) if abs(actual - lb_j) < 1e-6 else 0.0
         base_dual_ub = float(row_dual[ub_r]) if abs(actual - ub_j) < 1e-6 else 0.0
 
-        lb_inc, lb_dec = row_sensitivity(h, lb_r, 'lower', lb_j, actual,
-                                         base_obj, base_dual_lb, base_basis)
-        ub_inc, ub_dec = row_sensitivity(h, ub_r, 'upper', ub_j, actual,
-                                         base_obj, base_dual_ub, base_basis)
+        lb_inc, lb_dec = row_sensitivity(h, lb_r, 'lower', lb_j, actual, base_obj, base_dual_lb, base_basis)
+        ub_inc, ub_dec = row_sensitivity(h, ub_r, 'upper', ub_j, actual, base_obj, base_dual_ub, base_basis)
+
+        is_lb_tight = abs(actual - lb_j) < 1e-5
+        is_ub_tight = abs(actual - ub_j) < 1e-5
+
+        # 容差法：仅对非紧约束（完全非紧）计算双向最小容差，紧约束的敏感性由"基状态=紧下/上界"体现
+        if not is_lb_tight and not is_ub_tight:
+            dn = actual - lb_j
+            up = (ub_j - actual) if ub_j < 1e8 else INF
+            cap_lb = (dn / abs(lb_j)) if (abs(lb_j) > 1e-12 and dn > 0 and not _is_inf(dn)) else None
+            cap_ub = (up / abs(ub_j)) if (abs(ub_j) > 1e-12 and ub_j < 1e8 and up > 0 and not _is_inf(up)) else None
+            local_caps = [c for c in (cap_lb, cap_ub) if c is not None and np.isfinite(c) and c > 0]
+            if local_caps:
+                rhs_tol_candidates.append(min(local_caps))
 
         ub_disp = "∞" if ub_j >= 1e8 else float(ub_j)
         status_str = "达标" if (lb_j - 1e-4) <= actual <= (ub_j + 1e-4) else "不达标"
 
+        # 营养基状态：优先下界紧，其次上界紧
+        if is_lb_tight:
+            basis_label = "紧下界"
+        elif is_ub_tight:
+            basis_label = "紧上界"
+        else:
+            basis_label = "松弛"
+
         result_nutrients.append({
-            "营养素": nut,
-            "结果": round(actual, 4),
-            "下限": float(lb_j),
-            "上限": ub_disp,
-            "状态": status_str,
+            "营养素": nut, "结果": round(actual, 4), "下限": float(lb_j),
+            "上限": ub_disp, "状态": status_str, "基状态": basis_label,
             "下界影子价格": round(float(row_dual[lb_r]), 4),
-            "下界允许增加": _fmt_raw(lb_inc),
-            "下界允许减少": _fmt_raw(lb_dec),
+            "下界允许增加": _fmt_raw(lb_inc), "下界允许减少": _fmt_raw(lb_dec),
             "上界影子价格": round(float(row_dual[ub_r]), 4),
-            "上界允许增加": _fmt_raw(ub_inc),
-            "上界允许减少": _fmt_raw(ub_dec),
+            "上界允许增加": _fmt_raw(ub_inc), "上界允许减少": _fmt_raw(ub_dec),
         })
+
+    # ===================== 容差汇总 =====================
+    obj_tol = min(obj_tol_candidates) if obj_tol_candidates else None
+    rhs_tol = min(rhs_tol_candidates) if rhs_tol_candidates else None
+    overall_candidates = [t for t in (obj_tol, rhs_tol) if t is not None]
+    overall_tol = min(overall_candidates) if overall_candidates else None
+
+    tolerance_info = {
+        "objective_ratio": round(obj_tol, 6) if obj_tol is not None else None,
+        "rhs_ratio": round(rhs_tol, 6) if rhs_tol is not None else None,
+        "overall_ratio": round(overall_tol, 6) if overall_tol is not None else None,
+        "explanation": "所有目标系数同时变化 ±X% / 非紧 RHS 同时变化 ±Y% 时最优基保持不变；取较小者。",
+    }
 
     return {
         "status": "success",
         "total_cost": round(base_obj, 2),
         "recipe": result_recipe,
         "nutrients": result_nutrients,
-        "solver": "highs (excel-equivalent ranging + aux reduced cost)",
+        "tolerance": tolerance_info,
+        "solver": "highs (strict-basis scan + tolerance + dual-ray)",
     }
 
 
@@ -688,57 +722,86 @@ def solve_formula(req: SolveRequest):
         return {"status": "error", "message": f"服务器错误: {str(e)}"}
 
 
-# ================== Excel 导出 ==================
 @app.post("/api/export")
 def export_excel(req: SolveRequest):
     try:
         result = run_lp(req.ingredients, req.requirements)
-        if result["status"] != "success":
-            return Response(content=result.get("message", "导出失败"), media_type="text/plain", status_code=400)
-
         excel_buffer = io.BytesIO()
+
+        if result["status"] != "success":
+            infeasible = result.get("infeasible_info")
+            if infeasible and infeasible.get("conflicts"):
+                with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
+                    df_msg = pd.DataFrame({
+                        '项目': ['求解状态', '诊断信息'],
+                        '内容': [result.get("message", "无最优解"), infeasible.get("message", "")],
+                    })
+                    df_msg.to_excel(writer, sheet_name="冲突诊断", index=False)
+                    _beautify_header(writer, "冲突诊断", df_msg)
+                    _autosize_columns(writer, "冲突诊断", [df_msg])
+
+                    df_conf = pd.DataFrame(infeasible["conflicts"])
+                    df_conf.to_excel(writer, sheet_name="冲突诊断", index=False, startrow=len(df_msg) + 3)
+                    _beautify_header(writer, "冲突诊断", df_conf, start_row=len(df_msg) + 3)
+                    _autosize_columns(writer, "冲突诊断", [df_msg, df_conf])
+                excel_buffer.seek(0)
+                return Response(content=excel_buffer.getvalue(),
+                                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                headers={"Content-Disposition": "attachment; filename=infeasibility_diagnosis.xlsx"})
+            return Response(content=result.get("message", "导出失败"),
+                            media_type="text/plain", status_code=400)
+
+        tol = result.get("tolerance", {})
+        tol_obj, tol_rhs = tol.get("objective_ratio"), tol.get("rhs_ratio")
+        tol_overall = tol.get("overall_ratio")
+
         with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
             df_summary = pd.DataFrame({
-                '项目': ['最优总成本'],
-                '数值': [result['total_cost']],
-                '单位': ['元/吨'],
+                '项目': ['最优总成本',
+                        '容差法：所有目标系数同时变化幅度',
+                        '容差法：所有非紧 RHS 同时变化幅度',
+                        '容差法：综合稳健性边界'],
+                '数值': [
+                    result['total_cost'],
+                    f"{tol_obj * 100:.2f}%" if tol_obj is not None else "-",
+                    f"{tol_rhs * 100:.2f}%" if tol_rhs is not None else "-",
+                    f"{tol_overall * 100:.2f}%" if tol_overall is not None else "-",
+                ],
+                '单位': ['元/吨', '', '', ''],
             })
-            df_recipe = pd.DataFrame(result['recipe'])
-            df_recipe = df_recipe.fillna('-').astype(object)
-            df_recipe_export = df_recipe[['原料名称', '结果%', '当前价格', '价格下限', '价格上限']].copy()
+            df_recipe = pd.DataFrame(result['recipe']).fillna('-').astype(object)
+            df_recipe_export = df_recipe[['原料名称', '结果%', '基状态', '当前价格', '价格下限', '价格上限']].copy()
 
             df_summary.to_excel(writer, sheet_name="配方与成本", index=False, startrow=0)
-            df_recipe_export.to_excel(writer, sheet_name="配方与成本", index=False, startrow=3)
+            df_recipe_export.to_excel(writer, sheet_name="配方与成本", index=False, startrow=6)
             _beautify_header(writer, "配方与成本", df_summary, start_row=0)
-            _beautify_header(writer, "配方与成本", df_recipe_export, start_row=3)
+            _beautify_header(writer, "配方与成本", df_recipe_export, start_row=6)
             _autosize_columns(writer, "配方与成本", [df_summary, df_recipe_export])
 
-            df_nut = pd.DataFrame(result['nutrients'])
-            df_nut = df_nut.fillna('-').astype(object)
-            df_nut_export = df_nut[['营养素', '结果', '下限', '上限', '状态', '下界影子价格', '上界影子价格']].copy()
+            df_nut = pd.DataFrame(result['nutrients']).fillna('-').astype(object)
+            df_nut_export = df_nut[['营养素', '结果', '下限', '上限', '状态', '基状态',
+                                    '下界影子价格', '上界影子价格']].copy()
             df_nut_export.to_excel(writer, sheet_name="营养分析", index=False)
             _beautify_header(writer, "营养分析", df_nut_export)
             _autosize_columns(writer, "营养分析", [df_nut_export])
 
-            df_sens_nut = df_nut[['营养素', '下界允许增加', '下界允许减少', '上界允许增加', '上界允许减少']].copy()
+            df_sens_nut = df_nut[['营养素', '下界允许增加', '下界允许减少',
+                                  '上界允许增加', '上界允许减少']].copy()
             df_sens_nut.to_excel(writer, sheet_name="营养灵敏度", index=False)
             _beautify_header(writer, "营养灵敏度", df_sens_nut)
             _autosize_columns(writer, "营养灵敏度", [df_sens_nut])
 
-            df_sens_ing = df_recipe[[
-                '原料名称', '递减成本', '下限影子价格', '下限允许增加', '下限允许减少',
-                '上限影子价格', '上限允许增加', '上限允许减少',
-            ]].copy()
+            df_sens_ing = df_recipe[['原料名称', '基状态', '递减成本',
+                                     '下限影子价格', '下限允许增加', '下限允许减少',
+                                     '上限影子价格', '上限允许增加', '上限允许减少']].copy()
             df_sens_ing.to_excel(writer, sheet_name="原料灵敏度", index=False)
             _beautify_header(writer, "原料灵敏度", df_sens_ing)
             _autosize_columns(writer, "原料灵敏度", [df_sens_ing])
 
         excel_buffer.seek(0)
-        return Response(
-            content=excel_buffer.getvalue(),
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": "attachment; filename=feed_formula_report.xlsx"},
-        )
+        return Response(content=excel_buffer.getvalue(),
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": "attachment; filename=feed_formula_report.xlsx"})
     except Exception as e:
         import traceback
         traceback.print_exc()

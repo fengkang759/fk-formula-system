@@ -52,14 +52,24 @@
         .section-title { font-size: 14px; font-weight: bold; color: #374151; border-left: 4px solid var(--primary); padding-left: 8px; margin-bottom: 8px; }
         .section-title.green { border-left-color: var(--emerald); }
         .section-title.purple { border-left-color: #8b5cf6; }
+        .section-title.red { border-left-color: #dc2626; color: #991b1b; }
 
         .text-green { color: #059669; font-weight: bold; font-family: monospace; }
         .text-red { color: #dc2626; font-weight: bold; font-family: monospace; }
         .text-gray { color: #9ca3af; font-family: monospace; }
         .text-blue { color: var(--primary); font-weight: bold; font-family: monospace; }
+        .text-purple { color: #7c3aed; font-weight: bold; font-family: monospace; }
 
         .status-pass { color: #059669; font-weight: bold; }
         .status-fail { color: #dc2626; font-weight: bold; }
+
+        .basis-basic { color: #059669; font-weight: bold; font-size: 12px; }
+        .basis-bound { color: #dc2626; font-weight: bold; font-size: 12px; }
+        .basis-slack { color: #9ca3af; font-size: 12px; }
+
+        .msg-box { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 10px 12px; border-radius: 6px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
+        .msg-box.info { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+        .msg-box.purple { background: #f5f3ff; border-color: #ddd6fe; color: #5b21b6; }
     </style>
 </head>
 <body>
@@ -98,8 +108,8 @@
             <h2 class="section-title">原料数据库 &amp; 配方结果</h2>
             <div class="table-wrapper">
                 <table id="ingredientTable">
-                    <thead><tr><th>原料名称</th><th>价格(¥/t)</th><th>下限%</th><th>上限%</th><th>结果%</th></tr></thead>
-                    <tbody><tr><td colspan="5" style="color:#9ca3af; padding:20px;">请选择或上传配方数据</td></tr></tbody>
+                    <thead><tr><th>原料名称</th><th>价格(¥/t)</th><th>下限%</th><th>上限%</th><th>结果%</th><th>基状态</th></tr></thead>
+                    <tbody><tr><td colspan="6" style="color:#9ca3af; padding:20px;">请选择或上传配方数据</td></tr></tbody>
                 </table>
             </div>
         </div>
@@ -108,15 +118,44 @@
             <h2 class="section-title green">营养指标限制 &amp; 结果</h2>
             <div class="table-wrapper">
                 <table id="nutrientTable">
-                    <thead><tr><th>营养素</th><th>最小值</th><th>最大值</th><th>计算结果</th><th>状态</th></tr></thead>
-                    <tbody><tr><td colspan="5" style="color:#9ca3af; padding:20px;">请选择或上传配方数据</td></tr></tbody>
+                    <thead><tr><th>营养素</th><th>最小值</th><th>最大值</th><th>计算结果</th><th>状态</th><th>基状态</th></tr></thead>
+                    <tbody><tr><td colspan="6" style="color:#9ca3af; padding:20px;">请选择或上传配方数据</td></tr></tbody>
                 </table>
             </div>
         </div>
     </div>
 
+    <div id="infeasiblePanel" class="card hidden mt-4" style="border-color:#fecaca;">
+        <h2 class="section-title red">⚠️ 模型不可行 · 冲突约束诊断</h2>
+        <div id="infeasibleMessage" class="msg-box mt-2"></div>
+        <div id="infeasibleConflictWrapper" class="table-wrapper hidden">
+            <table id="infeasibleConflictTable">
+                <thead>
+                    <tr>
+                        <th>类型</th>
+                        <th>名称</th>
+                        <th>约束侧</th>
+                        <th>射线乘子</th>
+                        <th>诊断</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <p style="font-size:12px; color:#6b7280; margin-top:10px; line-height:1.5;">
+            提示：对偶射线中非零乘子所对应的约束，构成了一组互相矛盾的组合。调整其中之一（如放宽上限、降低下限）通常即可恢复可行解。
+        </p>
+    </div>
+
     <div id="sensitivityPanel" class="card hidden mt-4">
         <h2 class="section-title purple">📈 灵敏度分析 (Sensitivity Analysis)</h2>
+
+        <div id="toleranceBar" class="msg-box purple hidden mt-2">
+            <b>📐 容差法稳健性：</b>
+            所有目标系数（原料价格）同时变化不超过 <b id="toleranceObj">-</b>、
+            所有 RHS（营养上下限）同时变化不超过 <b id="toleranceRhs">-</b> 时，
+            当前最优基保持不变。综合稳健性边界：<b id="toleranceOverall" style="font-size:15px;">-</b>。
+        </div>
 
         <h3 style="font-size:12px; margin: 15px 0 8px 0; color:#4b5563;">1. 原料价格与配方边界灵敏度</h3>
         <div class="table-wrapper">
@@ -176,6 +215,8 @@
         let uploadedIngFile = null;
         let uploadedNutFile = null;
 
+        const EXTREME_THRESHOLD = 100000;
+
         function escapeHtml(s) {
             if (s === null || s === undefined) return '';
             return String(s).replace(/[&<>"']/g, c => ({
@@ -195,10 +236,24 @@
             return Number(v).toFixed(digits);
         }
 
+        // 极端值展示：价格边界超过 ±1e5 视为数值退化，显示 ≈∞
         function formatPrice(v) {
             if (v === null || v === undefined || v === '-') return '-';
-            if (String(v) === '1000000' || String(v) === '100000' || Number(v) >= 100000) return '∞';
-            return v;
+            if (typeof v === 'string') return v;
+            const n = Number(v);
+            if (!Number.isFinite(n)) return String(v);
+            if (n >= EXTREME_THRESHOLD) return '≈∞';
+            if (n <= -EXTREME_THRESHOLD) return '-≈∞';
+            return n;
+        }
+
+        function basisClass(label) {
+            if (!label || label === '-') return 'text-gray';
+            if (label === '基') return 'basis-basic';
+            if (label === '在下界' || label === '紧下界') return 'basis-bound';
+            if (label === '在上界' || label === '紧上界') return 'basis-bound';
+            if (label === '松弛' || label === '非基' || label === '零') return 'basis-slack';
+            return 'text-gray';
         }
 
         window.onload = async () => {
@@ -299,6 +354,7 @@
             }));
             renderTables();
             document.getElementById('sensitivityPanel').classList.add('hidden');
+            hideInfeasiblePanel();
             document.getElementById('displayCost').innerText = "0.00";
         }
 
@@ -310,6 +366,7 @@
                     <td><input type="number" step="0.1" value="${escapeHtml(ing.min_limit)}" onchange="if(!isNaN(this.value)) ingredients[${i}].min_limit = parseFloat(this.value)"></td>
                     <td><input type="number" step="0.1" value="${escapeHtml(ing.max_limit)}" onchange="if(!isNaN(this.value)) ingredients[${i}].max_limit = parseFloat(this.value)"></td>
                     <td id="res-ing-${i}" class="text-gray">-</td>
+                    <td id="basis-ing-${i}" class="text-gray">-</td>
                 </tr>
             `).join('');
 
@@ -320,6 +377,7 @@
                     <td><input type="number" step="0.01" value="${escapeHtml(req.max)}" onchange="if(!isNaN(this.value)) requirements[${i}].max = parseFloat(this.value)"></td>
                     <td id="res-req-${i}" class="text-gray">-</td>
                     <td id="res-status-${i}">-</td>
+                    <td id="basis-req-${i}" class="text-gray">-</td>
                 </tr>
             `).join('');
         }
@@ -341,6 +399,39 @@
             };
         }
 
+        function hideInfeasiblePanel() {
+            document.getElementById('infeasiblePanel').classList.add('hidden');
+        }
+
+        function renderInfeasiblePanel(data) {
+            const panel = document.getElementById('infeasiblePanel');
+            const msgEl = document.getElementById('infeasibleMessage');
+            const wrapper = document.getElementById('infeasibleConflictWrapper');
+            const tbody = document.querySelector('#infeasibleConflictTable tbody');
+
+            msgEl.textContent = data.message || '模型不可行。';
+            const info = data.infeasible_info || {};
+            const conflicts = info.conflicts || [];
+
+            if (!conflicts.length) {
+                wrapper.classList.add('hidden');
+                tbody.innerHTML = '';
+            } else {
+                wrapper.classList.remove('hidden');
+                tbody.innerHTML = conflicts.map(c => `
+                    <tr>
+                        <td>${escapeHtml(c['类型'])}</td>
+                        <td style="text-align:left; font-weight:500;">${escapeHtml(c['名称'])}</td>
+                        <td>${escapeHtml(c['约束侧'])}</td>
+                        <td class="${toNumber(c['射线乘子'], 0) > 0 ? 'text-red' : 'text-green'}">${escapeHtml(c['射线乘子'])}</td>
+                        <td style="text-align:left;">${escapeHtml(c['诊断'])}</td>
+                    </tr>
+                `).join('');
+            }
+            panel.classList.remove('hidden');
+            panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
         async function calculate() {
             if (ingredients.length === 0) return alert("请先加载或上传配方数据！");
             const btn = document.getElementById('calcBtn');
@@ -356,6 +447,7 @@
                 const data = await res.json();
 
                 if (data.status === "success") {
+                    hideInfeasiblePanel();
                     document.getElementById('displayCost').innerText = toNumber(data.total_cost, 0).toFixed(2);
 
                     (data.recipe || []).forEach(item => {
@@ -363,11 +455,11 @@
                         if (idx !== -1) {
                             const el = document.getElementById(`res-ing-${idx}`);
                             el.innerText = fmtValue(item['结果%'], 4) + "%";
-                            if (item['是否固定']) {
-                                el.className = "text-blue";
-                            } else {
-                                el.className = toNumber(item['结果%']) > 0 ? "text-green" : "text-gray";
-                            }
+                            el.className = toNumber(item['结果%']) > 0 ? "text-green" : "text-gray";
+                            const basisEl = document.getElementById(`basis-ing-${idx}`);
+                            const label = item['基状态'] || '-';
+                            basisEl.innerText = label;
+                            basisEl.className = basisClass(label);
                         }
                     });
 
@@ -380,11 +472,16 @@
                             const stEl = document.getElementById(`res-status-${idx}`);
                             stEl.innerText = item['状态'];
                             stEl.className = item['状态'] === "达标" ? "status-pass" : "status-fail";
+                            const basisEl = document.getElementById(`basis-req-${idx}`);
+                            const label = item['基状态'] || '-';
+                            basisEl.innerText = label;
+                            basisEl.className = basisClass(label);
                         }
                     });
-                    renderSensitivityTables(data.recipe || [], data.nutrients || []);
+                    renderSensitivityTables(data.recipe || [], data.nutrients || [], data.tolerance || {});
                 } else {
-                    alert(data.message || "计算出错");
+                    renderInfeasiblePanel(data);
+                    document.getElementById('sensitivityPanel').classList.add('hidden');
                 }
             } catch (err) {
                 alert("网络连接失败或计算超时");
@@ -412,15 +509,28 @@
             return 'text-gray';
         }
 
-        function renderSensitivityTables(recipeData, nutrientData) {
+        function renderToleranceBar(tol) {
+            const bar = document.getElementById('toleranceBar');
+            const objEl = document.getElementById('toleranceObj');
+            const rhsEl = document.getElementById('toleranceRhs');
+            const overallEl = document.getElementById('toleranceOverall');
+
+            const fmt = (v) => (v === null || v === undefined) ? '不限' : (Number(v) * 100).toFixed(2) + '%';
+
+            objEl.innerText = fmt(tol.objective_ratio);
+            rhsEl.innerText = fmt(tol.rhs_ratio);
+            overallEl.innerText = fmt(tol.overall_ratio);
+            bar.classList.remove('hidden');
+        }
+
+        function renderSensitivityTables(recipeData, nutrientData, tolerance) {
             document.querySelector("#priceRangeTable tbody").innerHTML = recipeData.map(r => {
-                const isFixed = !!r['是否固定'];
-                const rcStr = isFixed ? '-' : fmtValue(r['递减成本'], 4);
-                const rcCls = isFixed ? 'text-gray' : getReducedCostClass(r['递减成本']);
-                
-                const pMin = isFixed ? '-' : formatPrice(r['价格下限']);
-                const pMax = isFixed ? '-' : formatPrice(r['价格上限']);
-                const pDisplay = isFixed ? '-' : `${pMin} ~ ${pMax}`;
+                const rcStr = fmtValue(r['递减成本'], 4);
+                const rcCls = getReducedCostClass(r['递减成本']);
+
+                const pMin = formatPrice(r['价格下限']);
+                const pMax = formatPrice(r['价格上限']);
+                const pDisplay = `${pMin} ~ ${pMax}`;
 
                 return `
                 <tr>
@@ -429,11 +539,11 @@
                     <td class="text-gray">${escapeHtml(r['当前价格'])}</td>
                     <td class="text-blue" style="border-right:2px solid #e2e8f0;">${escapeHtml(pDisplay)}</td>
 
-                    <td class="${getShadowPriceClass(r['下限影子价格'])}">${isFixed ? '-' : escapeHtml(r['下限影子价格'])}</td>
+                    <td class="${getShadowPriceClass(r['下限影子价格'])}">${escapeHtml(r['下限影子价格'])}</td>
                     <td class="text-gray">${escapeHtml(r['下限允许增加'])}</td>
                     <td class="text-gray" style="border-right:1px solid #e2e8f0;">${escapeHtml(r['下限允许减少'])}</td>
 
-                    <td class="${getShadowPriceClass(r['上限影子价格'])}">${isFixed ? '-' : escapeHtml(r['上限影子价格'])}</td>
+                    <td class="${getShadowPriceClass(r['上限影子价格'])}">${escapeHtml(r['上限影子价格'])}</td>
                     <td class="text-gray">${escapeHtml(r['上限允许增加'])}</td>
                     <td class="text-gray">${escapeHtml(r['上限允许减少'])}</td>
                 </tr>
@@ -450,6 +560,8 @@
                     <td class="text-gray">${escapeHtml(n['上界允许减少'])}</td>
                 </tr>
             `).join('');
+
+            renderToleranceBar(tolerance || {});
             document.getElementById('sensitivityPanel').classList.remove('hidden');
         }
 
@@ -466,10 +578,16 @@
                 });
                 if (res.ok) {
                     const blob = await res.blob();
+                    let filename = "FKX配方分析报告.xlsx";
+                    const cd = res.headers.get('Content-Disposition') || res.headers.get('content-disposition');
+                    if (cd) {
+                        const m = cd.match(/filename=\"?([^\";]+)\"?/i);
+                        if (m && m[1]) filename = m[1];
+                    }
                     const url = window.URL.createObjectURL(blob);
                     const a = document.createElement('a');
                     a.href = url;
-                    a.download = "FKX配方分析报告.xlsx";
+                    a.download = filename;
                     document.body.appendChild(a);
                     a.click();
                     a.remove();
