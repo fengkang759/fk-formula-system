@@ -1,4 +1,4 @@
-# main3.py
+# main4.py
 from fastapi import FastAPI, UploadFile, File, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +25,7 @@ import httpx
 # =====================================================================
 _original_connect = http.client.HTTPSConnection.connect
 
+
 def _patched_connect(self):
     host_str = self.host if isinstance(self.host, str) else str(self.host, 'utf-8')
     if 'api.deepseek.com' in host_str:
@@ -33,6 +34,7 @@ def _patched_connect(self):
         self.sock = self._context.wrap_socket(self.sock, server_hostname=host_str)
     else:
         _original_connect(self)
+
 
 http.client.HTTPSConnection.connect = _patched_connect
 
@@ -55,14 +57,42 @@ VALID_RECIPE_RE = re.compile(r'^[\w\u4e00-\u9fa5\-]+$')
 INF = highspy.kHighsInf
 
 # ================== DeepSeek 配置 ==================
-# 【已移除默认预设 Key】强制用户在前端输入自己的 Key
 DEFAULT_DEEPSEEK_KEY = ""
 DEEPSEEK_API_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
 DEFAULT_DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+DEFAULT_MAX_TOKENS = int(os.environ.get("DEEPSEEK_MAX_TOKENS", "2000"))
 
 executor = ThreadPoolExecutor(max_workers=5)
 
-SYSTEM_PROMPT = """你是饲料配方专家。请用最简练的语言直接回答，字数<100字。禁止用表格，只用无序列表。"""
+SYSTEM_PROMPT_DETAIL = (
+    "你是饲料配方与线性规划专家。请基于用户提供的背景数据给出结构化、可核验的详细分析。"
+    "输出结构（用无序列表，不要用表格）：\n"
+    "1) 结论：当前解在给定约束下是否已最优、总成本；\n"
+    "2) 配方构成：主要原料及用量；\n"
+    "3) 核心紧约束：哪些营养素/原料紧贴上下限，影子价格多少，放宽方向与允许幅度；\n"
+    "4) 降本路径：**必须严格按理论降本额从大到小排序**，不得颠倒；\n"
+    "5) 风险与建议。\n"
+    "重要概念区分（必须严格遵守）：\n"
+    "- **用量边界**：原料实际用量是否紧贴其用量下限/上限（看‘基状态’）。\n"
+    "- **价格变动区间**：价格在此区间内变化不改变最优基/配方构成，但总成本会随价格变化。\n"
+    "二者不可混用。\n"
+    "**关于原料边界影子价格（极易出错）**：\n"
+    "- 下界影价 > 0 表示降低用量下限可降本，理论降本 = 下界影价 × 下界允许减少；\n"
+    "- 上界影价 < 0 表示提高用量上限可降本，理论降本 = |上界影价| × 上界允许增加；\n"
+    "- 严禁把非零的原料上界影子价格说成 0。\n"
+    "**关于降本表述（极易出错）**：\n"
+    "- ‘放宽用量下限’不等于‘配方中该原料用量归零’；放宽下限后最优用量可能下降，但具体数值需重新求解确认，不得直接说成‘X%→0%’。\n"
+    "- 降本路径必须按理论降本额严格降序；若两个降本额非常接近，仍按数值大小排序，不得凭主观判断颠倒。\n"
+    "要求：引用具体数值；严禁编造；若已最优，必须明确说明‘现有约束下已最优’。"
+)
+
+SYSTEM_PROMPT_BRIEF = (
+    "你是饲料配方专家。请只基于用户提供的背景数据直接回答，字数<150字。"
+    "禁止用表格，只用无序列表。严禁编造数值。若已最优，明确说明‘现有约束下已最优’。"
+    "严格区分‘用量边界’与‘价格变动区间’；严禁把非零原料上界影价说成 0。"
+)
+
+SYSTEM_PROMPT = SYSTEM_PROMPT_DETAIL
 
 
 class SolveRequest(BaseModel):
@@ -79,7 +109,7 @@ class AIChatRequest(BaseModel):
     api_key: Optional[str] = None
     model: Optional[str] = None
     temperature: Optional[float] = 0.1
-    max_tokens: Optional[int] = 200
+    max_tokens: Optional[int] = DEFAULT_MAX_TOKENS
 
 
 # ================== 工具函数 ==================
@@ -166,7 +196,7 @@ async def call_deepseek_stream(messages, api_key, model, temperature, max_tokens
         "model": model or DEFAULT_DEEPSEEK_MODEL,
         "messages": messages,
         "temperature": 0.1 if temperature is None else float(temperature),
-        "max_tokens": 200 if max_tokens is None else int(max_tokens),
+        "max_tokens": DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens),
         "stream": True,
     }
     headers = {
@@ -487,7 +517,6 @@ def run_lp(ing_data, req_data):
             for i in range(n):
                 content[i, j] = parse_numeric(col[i], 0)
 
-    # ---------- 主模型 ----------
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.addCols(n, price_base, np.zeros(n), np.full(n, INF), 0, 0, 0, 0)
@@ -578,23 +607,33 @@ def run_lp(ing_data, req_data):
             return True
 
     def _fmt_pct_frac(v):
-        if v is None: return "-"
-        if _is_inf(v): return "∞"
-        try: return round(float(v) * 100, 4)
-        except Exception: return "-"
+        if v is None:
+            return "-"
+        if _is_inf(v):
+            return "∞"
+        try:
+            return round(float(v) * 100, 4)
+        except Exception:
+            return "-"
 
     def _fmt_raw(v):
-        if v is None: return "-"
-        if _is_inf(v): return "∞"
-        try: return round(float(v), 4)
-        except Exception: return "-"
+        if v is None:
+            return "-"
+        if _is_inf(v):
+            return "∞"
+        try:
+            return round(float(v), 4)
+        except Exception:
+            return "-"
 
     def _price_bound(rv, is_lower=True):
-        if _is_inf(rv): return "-∞" if is_lower else "∞"
-        try: return round(float(rv), 2)
-        except Exception: return "-∞" if is_lower else "∞"
+        if _is_inf(rv):
+            return "-∞" if is_lower else "∞"
+        try:
+            return round(float(rv), 2)
+        except Exception:
+            return "-∞" if is_lower else "∞"
 
-    # ---- 用于容差法计算的累加器 ----
     obj_sum = 0.0
     rhs_sum = 0.0
 
@@ -603,7 +642,7 @@ def run_lp(ing_data, req_data):
         qty = float(x_val[i]) * 100.0
         lb_i, ub_i, xi = float(lb_ing[i]), float(ub_ing[i]), float(x_val[i])
         is_fixed = (ub_i - lb_i) < 1e-9
-        
+
         if is_fixed:
             result_recipe.append({
                 "原料名称": ing, "结果%": round(qty, 4), "递减成本": "-",
@@ -647,7 +686,6 @@ def run_lp(ing_data, req_data):
                 inc_lb, dec_lb = max(0.0, xi - lb_i), INF
             inc_lb_disp, dec_lb_disp = _fmt_pct_frac(inc_lb), _fmt_pct_frac(dec_lb)
 
-        # 判断基状态
         if xi <= lb_i + 1e-6:
             basis_status = "在下界"
         elif xi >= ub_i - 1e-6:
@@ -655,7 +693,6 @@ def run_lp(ing_data, req_data):
         else:
             basis_status = "基"
 
-        # 计算容差累加（目标系数）
         if price_base[i] > 1e-9:
             p_dn = cost_dn_val if not _is_inf(cost_dn_val) else float(price_base[i]) - INF
             p_up = cost_up_val if not _is_inf(cost_up_val) else float(price_base[i]) + INF
@@ -685,11 +722,10 @@ def run_lp(ing_data, req_data):
         base_dual_ub = float(row_dual[ub_r]) if abs(actual - ub_j) < 1e-6 else 0.0
         lb_inc, lb_dec = row_sensitivity(h, lb_r, 'lower', lb_j, actual, base_obj, base_dual_lb, base_basis)
         ub_inc, ub_dec = row_sensitivity(h, ub_r, 'upper', ub_j, actual, base_obj, base_dual_ub, base_basis)
-        
+
         ub_disp = "∞" if ub_j >= 1e8 else float(ub_j)
         status_str = "达标" if (lb_j - 1e-4) <= actual <= (ub_j + 1e-4) else "不达标"
-        
-        # 判断基状态
+
         if abs(actual - lb_j) < 1e-6 and abs(actual - ub_j) < 1e-6:
             basis_status = "双重紧"
         elif abs(actual - lb_j) < 1e-6:
@@ -699,7 +735,6 @@ def run_lp(ing_data, req_data):
         else:
             basis_status = "松弛"
 
-        # 计算容差累加（RHS）
         if lb_j > 1e-9 and not _is_inf(lb_inc) and lb_inc > 1e-9:
             rhs_sum += lb_j / lb_inc
         if ub_j < 1e8 and not _is_inf(ub_dec) and ub_dec > 1e-9:
@@ -715,7 +750,6 @@ def run_lp(ing_data, req_data):
             "基状态": basis_status
         })
 
-    # 计算最终容差
     obj_ratio = 1.0 / obj_sum if obj_sum > 1e-9 else None
     rhs_ratio = 1.0 / rhs_sum if rhs_sum > 1e-9 else None
     overall_sum = obj_sum + rhs_sum
@@ -797,7 +831,6 @@ async def upload_csv(ing_file: UploadFile = File(...), nut_file: UploadFile = Fi
 
 @app.post("/api/ai-chat-stream")
 async def ai_chat_stream(req: AIChatRequest):
-    # 取消默认 Key，仅使用用户传入的 Key
     api_key = (req.api_key or DEFAULT_DEEPSEEK_KEY or "").strip()
     if not api_key:
         return StreamingResponse(
@@ -950,9 +983,10 @@ HTML_CONTENT = r"""
         .msg-box { background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; padding: 10px 12px; border-radius: 6px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
         .msg-box.info { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
         .msg-box.purple { background: #f5f3ff; border-color: #ddd6fe; color: #5b21b6; }
+        .msg-box.green { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
 
         .modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(15, 23, 42, 0.6); backdrop-filter: blur(2px); display: flex; justify-content: center; align-items: center; z-index: 1000; padding: 15px; }
-        .modal-content { background: white; border-radius: 12px; width: 100%; max-width: 880px; max-height: 100%; display: flex; flex-direction: column; box-shadow: 0 10px 25px rgba(0,0,0,0.2); overflow: hidden; }
+        .modal-content { background: white; border-radius: 12px; width: 100%; max-width: 920px; max-height: 100%; display: flex; flex-direction: column; box-shadow: 0 10px 25px rgba(0,0,0,0.2); overflow: hidden; }
         .modal-header { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; padding: 15px 20px; border-bottom: 1px solid var(--border); background: #f8fafc; }
         .modal-footer { flex-shrink: 0; display: flex; padding: 15px; border-top: 1px solid var(--border); background: #f8fafc; gap: 10px; }
         .modal-body { padding: 20px; overflow-y: auto; flex: 1; min-height: 0; font-size: 14px; line-height: 1.7; color: #334155; }
@@ -983,7 +1017,9 @@ HTML_CONTENT = r"""
         .cursor-blink { display: inline-block; width: 6px; height: 15px; background-color: var(--purple); animation: blink 1s step-end infinite; vertical-align: text-bottom; margin-left: 2px; }
         @keyframes blink { 50% { opacity: 0; } }
 
-        /* 悬浮球样式 */
+        .mode-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #475569; padding: 4px 10px; background: #eef2ff; border-radius: 14px; border: 1px solid #c7d2fe; }
+        .mode-switch input { width: auto; margin: 0; }
+
         .ai-float-ball {
             position: fixed;
             bottom: 30px;
@@ -1157,20 +1193,24 @@ HTML_CONTENT = r"""
                     DeepSeek 专家智能解读
                 </h3>
                 <div style="display:flex; gap:8px; align-items:center;">
+                    <label class="mode-switch" title="关闭后回答更简短">
+                        <input type="checkbox" id="detailMode" checked>
+                        <span>详细模式</span>
+                    </label>
                     <button class="btn-mini" onclick="reAnalyze()" id="reAnalyzeBtn">重新解读</button>
-                    <!-- 新增最小化按钮 -->
                     <button class="btn-mini" onclick="minimizeAIModal()" id="minimizeBtn" title="最小化">—</button>
                     <button class="close-btn" onclick="closeAIModal()">&times;</button>
                 </div>
             </div>
             <div class="modal-body" id="aiContent"></div>
             <div class="quick-questions" id="quickQuestions">
-                <button onclick="askQuick('请解释影子价格的经济学含义')" id="qq1">影子价格怎么理解？</button>
-                <button onclick="askQuick('若想进一步降低成本，优先调整哪些原料或约束？')" id="qq2">如何进一步降本？</button>
-                <button onclick="askQuick('若模型不可行，请给出具体的修复顺序')" id="qq3">不可行怎么修？</button>
-                <button onclick="askQuick('为什么有些原料用量为 0？')" id="qq4">为何用量为 0？</button>
+                <button onclick="askQuick('配方是否最佳？请给出结论、核心紧约束、按理论降本额严格降序的降本路径')" id="qq0">配方是否最佳</button>
+                <button onclick="askQuick('请逐项解释赖氨酸、蛋氨酸下界影子价格及放宽极限，并说明放宽后成本变化')" id="qq1">解释核心影价</button>
+                <button onclick="askQuick('请列出所有非零原料上界影子价格及其放宽降本额，不要遗漏')" id="qq2">原料上界影价与降本</button>
+                <button onclick="askQuick('请区分说明原料的用量边界状态与价格变动区间，不要混用')" id="qq3">用量边界 vs 价格区间</button>
+                <button onclick="askQuick('若想把成本降到更低，需要放宽哪些约束？请按理论降本额排序')" id="qq4">降本具体路径</button>
+                <button onclick="askQuick('若模型不可行，请给出具体的修复顺序和每一步的数值')" id="qq5">不可行怎么修</button>
             </div>
-            <!-- 修改区域开始：增加 API Key 输入框 -->
             <div class="modal-footer" style="flex-direction: column; gap: 10px; padding: 10px 15px;">
                 <div style="display: flex; gap: 8px; width: 100%;">
                     <input type="password" id="apiKeyInput" placeholder="必填：请输入您的 DeepSeek API Key (sk-...)" style="flex: 1; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 20px; outline: none; font-size: 12px;">
@@ -1181,11 +1221,9 @@ HTML_CONTENT = r"""
                     <button id="aiSendBtn" onclick="sendAIChat()">发送</button>
                 </div>
             </div>
-            <!-- 修改区域结束 -->
         </div>
     </div>
 
-    <!-- 最小化后的悬浮球 -->
     <div id="aiFloatBall" class="ai-float-ball hidden" onclick="restoreAIModal()" title="展开 AI 解读">
         <svg width="24" height="24" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
@@ -1201,7 +1239,36 @@ HTML_CONTENT = r"""
         let coreContextPrompt = "";
 
         const EXTREME_THRESHOLD = 100000;
-        const AI_CHAT_SYSTEM_PROMPT = "你是饲料配方专家。请用最简练的语言直接回答，字数<80字。禁止用表格，只用无序列表。";
+        const DETAIL_MAX_TOKENS = 2000;
+        const BRIEF_MAX_TOKENS = 300;
+
+        const AI_CHAT_SYSTEM_PROMPT_DETAIL = (
+            "你是饲料配方与线性规划专家。请基于用户提供的背景数据给出结构化、可核验的详细分析。\n" +
+            "输出结构（用无序列表，不要用表格）：\n" +
+            "1) 结论：当前解在给定约束下是否已最优、总成本；\n" +
+            "2) 配方构成：主要原料及用量；\n" +
+            "3) 核心紧约束：哪些营养素/原料紧贴上下限，影子价格多少，放宽方向与允许幅度；\n" +
+            "4) 降本路径：**必须严格按理论降本额从大到小排序**，不得颠倒；\n" +
+            "5) 风险与建议。\n" +
+            "重要概念区分（必须严格遵守）：\n" +
+            "- **用量边界**：原料实际用量是否紧贴其用量下限/上限（看‘基状态’）。\n" +
+            "- **价格变动区间**：价格在此区间内变化不改变最优基/配方构成，但总成本会随价格变化。\n" +
+            "二者不可混用。\n" +
+            "**关于原料边界影子价格（极易出错）**：\n" +
+            "- 下界影价 > 0 表示降低用量下限可降本，理论降本 = 下界影价 × 下界允许减少；\n" +
+            "- 上界影价 < 0 表示提高用量上限可降本，理论降本 = |上界影价| × 上界允许增加；\n" +
+            "- 严禁把非零的原料上界影子价格说成 0。\n" +
+            "**关于降本表述（极易出错）**：\n" +
+            "- ‘放宽用量下限’不等于‘配方中该原料用量归零’；放宽下限后最优用量可能下降，但具体数值需重新求解确认，不得直接说成‘X%→0%’。\n" +
+            "- 降本路径必须按理论降本额严格降序；若两个降本额非常接近，仍按数值大小排序，不得凭主观判断颠倒。\n" +
+            "要求：引用具体数值；严禁编造；若已最优，必须明确说明‘现有约束下已最优’。"
+        );
+
+        const AI_CHAT_SYSTEM_PROMPT_BRIEF = (
+            "你是饲料配方专家。请只基于用户提供的背景数据直接回答，字数<150字。禁止用表格，只用无序列表。" +
+            "严禁编造数值。若已最优，明确说明‘现有约束下已最优’。" +
+            "严格区分‘用量边界’与‘价格变动区间’；严禁把非零原料上界影价说成 0。"
+        );
 
         function escapeHtml(s) {
             if (s === null || s === undefined) return '';
@@ -1242,12 +1309,10 @@ HTML_CONTENT = r"""
         }
 
         window.onload = async () => {
-            // 读取保存的 API Key
             const savedKey = localStorage.getItem('deepseek_api_key');
             if (savedKey) {
                 document.getElementById('apiKeyInput').value = savedKey;
             }
-
             try {
                 const res = await fetch('/api/files');
                 const data = await res.json();
@@ -1261,7 +1326,6 @@ HTML_CONTENT = r"""
             } catch (e) { console.error("加载列表失败", e); }
         };
 
-        // 新增：保存 API Key 到本地
         function saveApiKey() {
             const key = document.getElementById('apiKeyInput').value.trim();
             if (key) {
@@ -1278,7 +1342,6 @@ HTML_CONTENT = r"""
             const nutInput = document.getElementById('nutFile');
             if (ingInput.files.length > 0) uploadedIngFile = ingInput.files[0];
             if (nutInput.files.length > 0) uploadedNutFile = nutInput.files[0];
-
             if (uploadedIngFile) document.getElementById('uploadStatus').innerText = "原料已选✅ ";
             if (uploadedNutFile) document.getElementById('uploadStatus').innerText += "营养已选✅";
             if (uploadedIngFile && uploadedNutFile) uploadData();
@@ -1289,7 +1352,6 @@ HTML_CONTENT = r"""
             formData.append("ing_file", uploadedIngFile);
             formData.append("nut_file", uploadedNutFile);
             document.getElementById('uploadStatus').innerText = "正在解析...";
-
             const xhr = new XMLHttpRequest();
             xhr.open("POST", window.location.origin + "/api/upload", true);
             xhr.onload = function () {
@@ -1481,24 +1543,30 @@ HTML_CONTENT = r"""
 
         function generateCoreContext(result) {
             if (!result || result.status !== "success") {
-                coreContextPrompt = `状态: 不可行。冲突：${JSON.stringify(result.infeasible_info?.conflicts || [])}。`;
+                coreContextPrompt = `[背景] 状态: 模型不可行。冲突：${JSON.stringify(result.infeasible_info?.conflicts || [])}。`;
                 return;
             }
-            let topNutrients = (result.nutrients || [])
-                .filter(n => Math.abs(Number(n['下界影子价格'])) > 0.1 || Math.abs(Number(n['上界影子价格'])) > 0.1)
-                .sort((a, b) => {
-                    let maxA = Math.max(Math.abs(Number(a['下界影子价格'])), Math.abs(Number(a['上界影子价格'])));
-                    let maxB = Math.max(Math.abs(Number(b['下界影子价格'])), Math.abs(Number(b['上界影子价格'])));
-                    return maxB - maxA;
-                }).slice(0, 2)
-                .map(n => {
-                    let dual = Math.abs(Number(n['下界影子价格'])) > Math.abs(Number(n['上界影子价格'])) ? n['下界影子价格'] : n['上界影子价格'];
-                    return `${n['营养素']}(影价${dual})`;
-                });
+            const nutLines = (result.nutrients || []).map(n =>
+                `${n['营养素']}(结果${n['结果']},下限${n['下限']},上限${n['上限']},基状态${n['基状态']},` +
+                `下界影价${n['下界影子价格']},下界允许减少${n['下界允许减少']},下界允许增加${n['下界允许增加']},` +
+                `上界影价${n['上界影子价格']},上界允许减少${n['上界允许减少']},上界允许增加${n['上界允许增加']})`
+            ).join("；");
 
-            let recipeText = (result.recipe || []).filter(r => Number(r['结果%']) > 0).map(r => `${r['原料名称']}${r['结果%']}%`).join(",");
+            const ingLines = (result.recipe || []).filter(r => Number(r['结果%']) > 0).map(r =>
+                `${r['原料名称']}(用量${r['结果%']}%,用量基状态${r['基状态']},当前价格${r['当前价格']},` +
+                `价格变动区间[${r['价格下限']},${r['价格上限']}],递减成本${r['递减成本']},` +
+                `下限影价${r['下限影子价格']},下限允许减少${r['下限允许减少']},下限允许增加${r['下限允许增加']},` +
+                `上限影价${r['上限影子价格']},上限允许减少${r['上限允许减少']},上限允许增加${r['上限允许增加']})`
+            ).join("；");
 
-            coreContextPrompt = `[背景] 总成本${result.total_cost}元。核心受限指标: ${topNutrients.join('、')}。配方: ${recipeText}。`;
+            coreContextPrompt =
+                `[背景] 状态: 已求得最优解，总成本${result.total_cost}元/吨（现有约束下已最优）。\n` +
+                `概念说明：'用量基状态'描述原料实际用量是否紧贴用量上下限；'价格变动区间'描述价格在什么范围内变化不改变最优基。二者不可混用。\n` +
+                `影子价格符号说明：下界影价>0 表示降低下限可降本；上界影价<0 表示提高上限可降本。严禁把非零的原料上界影价说成 0。\n` +
+                `降本路径必须严格按理论降本额降序；‘放宽下限’≠‘用量归零’。\n` +
+                `配方构成：${ingLines}。\n` +
+                `全部营养指标：${nutLines}。\n` +
+                `请基于以上数据回答，引用具体数值，不要编造，不要声称当前配方在现有约束下非最优。`;
         }
 
         function getShadowPriceClass(val) {
@@ -1524,10 +1592,16 @@ HTML_CONTENT = r"""
             const objEl = document.getElementById('toleranceObj');
             const rhsEl = document.getElementById('toleranceRhs');
             const overallEl = document.getElementById('toleranceOverall');
-            const fmt = (v) => (v === null || v === undefined) ? '不限' : (Number(v) * 100).toFixed(2) + '%';
-            objEl.innerText = fmt(tol.objective_ratio);
-            rhsEl.innerText = fmt(tol.rhs_ratio);
-            overallEl.innerText = fmt(tol.overall_ratio);
+            const fmt = (v) => {
+                if (v === null || v === undefined) return '不限';
+                const pct = Number(v) * 100;
+                if (!Number.isFinite(pct)) return '不限';
+                if (pct > 0 && pct < 0.01) return '&lt;0.01%';
+                return pct.toFixed(2) + '%';
+            };
+            objEl.innerHTML = fmt(tol.objective_ratio);
+            rhsEl.innerHTML = fmt(tol.rhs_ratio);
+            overallEl.innerHTML = fmt(tol.overall_ratio);
             bar.classList.remove('hidden');
         }
 
@@ -1611,7 +1685,6 @@ HTML_CONTENT = r"""
         function toggleAIModal() {
             const modal = document.getElementById('aiModal');
             const floatBall = document.getElementById('aiFloatBall');
-            
             if (modal.classList.contains('hidden') && floatBall.classList.contains('hidden')) {
                 showAIAnalysis();
             } else {
@@ -1619,8 +1692,8 @@ HTML_CONTENT = r"""
             }
         }
 
-        function closeAIModal() { 
-            document.getElementById('aiModal').classList.add('hidden'); 
+        function closeAIModal() {
+            document.getElementById('aiModal').classList.add('hidden');
             document.getElementById('aiFloatBall').classList.add('hidden');
             document.getElementById('aiBtnText').innerText = "AI 深度解读";
         }
@@ -1659,11 +1732,12 @@ HTML_CONTENT = r"""
 
             let md = `### 📊 配方灵敏度深度分析\n`;
             md += `**当前最优成本**：<span style="color:#ea580c;font-weight:bold;font-size:16px;">${result.total_cost} 元/吨</span>\n\n`;
+            md += `> ✅ **结论**：在给定的原料上下限与营养上下限约束下，当前解已是最优解。下文"影子价格高"仅说明某些紧约束是限制成本进一步下降的因素；若放宽这些紧约束可进一步降本，但**不代表当前配方在现有约束下非最优**。\n\n`;
 
             let activeIngredients = (result.recipe || []).filter(r => Number(r['结果%']) > 0.0001);
             md += `#### 🌾 1. 配方构成\n`;
             if (activeIngredients.length > 0) {
-                activeIngredients.sort((a,b) => Number(b['结果%']) - Number(a['结果%']));
+                activeIngredients.sort((a, b) => Number(b['结果%']) - Number(a['结果%']));
                 md += activeIngredients.map(r => `- **${r['原料名称']}**: ${r['结果%']}%`).join('\n') + '\n';
             } else {
                 md += `无原料被使用。\n`;
@@ -1688,16 +1762,19 @@ HTML_CONTENT = r"""
                     let ubDual = Number(n['上界影子价格']) || 0;
                     if (Math.abs(lbDual) > 1e-4) {
                         md += `- **${n['营养素']}** (当前${n['结果']}，紧贴下限${n['下限']})\n`;
-                        md += `  - 影子价格：**${lbDual}**。若下限放宽 1 单位，成本可**降低 ${lbDual}** 元。\n`;
+                        md += `  - 下界影子价格：**${lbDual}**。若将下限**放宽（降低）** 1 单位，成本可**降低 ${Math.abs(lbDual)} 元/吨**。\n`;
+                        if (n['下界允许减少'] && n['下界允许减少'] !== '∞' && n['下界允许减少'] !== 'Infinity') {
+                            md += `  - 放宽极限（下界允许减少）：最多可降低 **${n['下界允许减少']} 单位**；超出后基会改变。\n`;
+                        }
                         if (n['下界允许增加'] && n['下界允许增加'] !== '∞' && n['下界允许增加'] !== 'Infinity') {
-                            md += `  - 放宽极限：最多可增加 ${n['下界允许增加']} 单位。\n`;
+                            md += `  - 收紧极限（下界允许增加）：最多可提高 ${n['下界允许增加']} 单位；收紧会提高成本。\n`;
                         }
                     }
                     if (Math.abs(ubDual) > 1e-4) {
                         md += `- **${n['营养素']}** (当前${n['结果']}，紧贴上限${n['上限']})\n`;
-                        md += `  - 影子价格：**${ubDual}**。若上限放宽 1 单位，成本可变化 **${Math.abs(ubDual)}** 元。\n`;
+                        md += `  - 上界影子价格：**${ubDual}**。若将上限**放宽（提高）** 1 单位，成本可**变化 ${Math.abs(ubDual)} 元/吨**。\n`;
                         if (n['上界允许增加'] && n['上界允许增加'] !== '∞' && n['上界允许增加'] !== 'Infinity') {
-                            md += `  - 放宽极限：最多可增加 ${n['上界允许增加']} 单位。\n`;
+                            md += `  - 放宽极限（上界允许增加）：最多可提高 **${n['上界允许增加']} 单位**；超出后基会改变。\n`;
                         }
                     }
                 });
@@ -1706,23 +1783,120 @@ HTML_CONTENT = r"""
             }
             md += `\n`;
 
-            md += `#### 💰 3. 降本方向与原料灵敏度\n`;
-            (result.recipe || []).forEach(r => {
-                let usage = Number(r['结果%']);
-                let rc = Number(r['递减成本']);
-                if (usage > 0.0001 && Math.abs(rc) < 1e-4) {
-                    md += `- **${r['原料名称']}** (用量${r['结果%']}%)：当前价格在 [${r['价格下限']}, ${r['价格上限']}] 区间内变动，不影响当前配方。\n`;
-                }
+            md += `#### 💰 3. 原料灵敏度\n`;
+            md += `> **概念区分**：① **用量边界**：配方中实际用量是否紧贴其用量下限/上限（看“基状态”）；② **价格变动区间**：价格在该区间内变化时，最优基/配方构成不变，但总成本会随价格变化；③ **原料边界影子价格**：衡量放宽用量上下限的理论降本额。三者不可混用。\n\n`;
+
+            md += `##### 3.1 用量边界状态\n`;
+            const boundIngs = (result.recipe || []).filter(r => {
+                const bs = r['基状态'] || '';
+                return bs === '在下界' || bs === '在上界' || bs === '双重紧' || bs === '固定';
+            });
+            if (boundIngs.length > 0) {
+                boundIngs.forEach(r => {
+                    md += `- **${r['原料名称']}**：用量 ${r['结果%']}%，基状态「${r['基状态']}」。\n`;
+                });
+            } else {
+                md += `- 无原料紧贴用量上下界。\n`;
+            }
+            md += `\n`;
+
+            md += `##### 3.2 价格变动区间（区间内变动不改变最优基）\n`;
+            const activeRangeIngs = (result.recipe || []).filter(r => Number(r['结果%']) > 0.0001 && r['基状态'] !== '固定');
+
+            // ✅ 修复 1：对用量 0% 的原料，价格降至“价格下限”（= 当前价 - 递减成本）以下才可能进入配方
+            const zeroRangeIngs = (result.recipe || []).filter(r => {
+                if (Number(r['结果%']) > 0.0001) return false;
+                if (r['基状态'] === '固定') return false;
+                if (Number(r['递减成本']) <= 1e-4) return false;
+                return r['价格下限'] !== '-' && r['价格下限'] !== '-∞' && r['价格下限'] !== '-≈∞';
             });
 
-            let zeroIngredients = (result.recipe || []).filter(r => Number(r['结果%']) <= 0.0001 && r['价格上限'] !== '-');
-            if (zeroIngredients.length > 0) {
-                md += `\n> 💡 **替代/降本潜力**：以下原料未进入配方，若降价至特定区间，即可替代现有原料降本：\n`;
-                zeroIngredients.forEach(ing => {
-                    if (ing['价格上限'] !== '∞' && ing['价格上限'] !== '≈∞') {
-                        md += `- **${ing['原料名称']}**：需降价至 **${ing['价格上限']}** 元以下。\n`;
-                    }
+            if (activeRangeIngs.length > 0) {
+                md += `**A. 进入配方（区间内变动不改变配方构成，但总成本随价格线性变化）：**\n`;
+                activeRangeIngs.forEach(r => {
+                    md += `- **${r['原料名称']}**：当前价格 ${r['当前价格']}，允许区间 [${formatPrice(r['价格下限'])}, ${formatPrice(r['价格上限'])}]。\n`;
                 });
+            } else {
+                md += `- 无进入配方的非固定用量原料。\n`;
+            }
+
+            if (zeroRangeIngs.length > 0) {
+                md += `\n**B. 未进入配方（当前递减成本 > 0；价格需降至"价格下限"以下才可能进入配方）：**\n`;
+                zeroRangeIngs.forEach(r => {
+                    md += `- **${r['原料名称']}**：当前价格 ${r['当前价格']}，递减成本 ${Number(r['递减成本']).toFixed(4)}；若降至 **${formatPrice(r['价格下限'])}** 元以下，最优基可能改变（需重解）。\n`;
+                });
+            }
+
+            const fixedIngs = (result.recipe || []).filter(r => Number(r['结果%']) > 0.0001 && r['基状态'] === '固定');
+            if (fixedIngs.length > 0) {
+                md += `\n> 注：以下原料为固定用量，无“价格变动区间”概念，价格变化只改变总成本，不改变配方：${fixedIngs.map(r => r['原料名称']).join('、')}。\n`;
+            }
+            md += `\n`;
+
+            md += `##### 3.3 原料用量边界影子价格与放宽降本潜力（按理论降本额降序）\n`;
+            const costReductionList = [];
+            (result.recipe || []).forEach(r => {
+                const usage = Number(r['结果%']) || 0;
+                if (usage <= 0.0001) return;
+                const lbDual = Number(r['下限影子价格']) || 0;
+                const ubDual = Number(r['上限影子价格']) || 0;
+                const lbDec = r['下限允许减少'];
+                const ubInc = r['上限允许增加'];
+                if (lbDual > 1e-4 && lbDec !== '∞' && lbDec !== 'Infinity' && lbDec !== '-') {
+                    const decVal = Number(lbDec);
+                    if (Number.isFinite(decVal) && decVal > 1e-9) {
+                        const saving = lbDual * decVal;
+                        if (saving > 0.01) {
+                            costReductionList.push({
+                                name: r['原料名称'],
+                                direction: '放宽用量下限（降低下限）',
+                                dual: lbDual,
+                                allow: decVal,
+                                saving: saving,
+                                basis: r['基状态']
+                            });
+                        }
+                    }
+                }
+                if (ubDual < -1e-4 && ubInc !== '∞' && ubInc !== 'Infinity' && ubInc !== '-') {
+                    const incVal = Number(ubInc);
+                    if (Number.isFinite(incVal) && incVal > 1e-9) {
+                        const saving = Math.abs(ubDual) * incVal;
+                        if (saving > 0.01) {
+                            costReductionList.push({
+                                name: r['原料名称'],
+                                direction: '放宽用量上限（提高上限）',
+                                dual: ubDual,
+                                allow: incVal,
+                                saving: saving,
+                                basis: r['基状态']
+                            });
+                        }
+                    }
+                }
+            });
+            costReductionList.sort((a, b) => b.saving - a.saving);
+            if (costReductionList.length > 0) {
+                costReductionList.forEach(item => {
+                    md += `- **${item.name}**：${item.direction}；影价 ${item.dual.toFixed(4)} 元/吨/1%，允许幅度 ${item.allow} 个百分点；理论最大降本约 **${item.saving.toFixed(2)} 元/吨**（基状态：${item.basis}）。\n`;
+                });
+                md += `> 注：以上为当前基不变、在允许范围内的理论最大值；若放宽幅度超出允许范围，需重新求解。放宽下限 ≠ 配方中用量归零。\n`;
+            } else {
+                md += `- 当前无原料用量边界影价可转化为降本。\n`;
+            }
+
+            // ✅ 修复 2：用“价格下限”字段；先构建条目再决定是否写标题，避免空标题
+            const zeroIngredients = (result.recipe || []).filter(r => {
+                if (Number(r['结果%']) > 0.0001) return false;
+                if (r['基状态'] === '固定') return false;
+                if (Number(r['递减成本']) <= 1e-4) return false;
+                return r['价格下限'] !== '-' && r['价格下限'] !== '-∞' && r['价格下限'] !== '-≈∞';
+            });
+            if (zeroIngredients.length > 0) {
+                const lines = zeroIngredients.map(ing =>
+                    `- **${ing['原料名称']}**：当前价格 ${ing['当前价格']}，递减成本 ${Number(ing['递减成本']).toFixed(4)}；需降价至 **${formatPrice(ing['价格下限'])}** 元以下才可能进入配方。`
+                ).join('\n');
+                md += `\n> 💡 **替代/降本潜力（未进入配方，价格需降至"价格下限"以下才可能进入）**：\n${lines}\n`;
             }
             return md;
         }
@@ -1767,203 +1941,362 @@ HTML_CONTENT = r"""
             }
         }
 
+        // ✅ 通用函数：构建降本候选并严格按 saving 降序
+        function buildCostReductionCandidates(result) {
+            const candidates = [];
+            (result.nutrients || []).forEach(n => {
+                const lbDual = Number(n['下界影子价格']) || 0;
+                const ubDual = Number(n['上界影子价格']) || 0;
+                if (lbDual > 1e-4) {
+                    const dec = Number(n['下界允许减少']);
+                    if (Number.isFinite(dec) && dec > 1e-9) {
+                        candidates.push({
+                            type: '营养素',
+                            name: n['营养素'],
+                            action: `降低下限 ${dec} 单位（${Number(n['下限']).toFixed(4)} → ${(Number(n['下限']) - dec).toFixed(4)}）`,
+                            dual: lbDual, allow: dec, saving: lbDual * dec
+                        });
+                    }
+                }
+                if (ubDual < -1e-4) {
+                    const inc = Number(n['上界允许增加']);
+                    if (Number.isFinite(inc) && inc > 1e-9) {
+                        candidates.push({
+                            type: '营养素',
+                            name: n['营养素'],
+                            action: `提高上限 ${inc} 单位（${Number(n['上限']).toFixed(4)} → ${(Number(n['上限']) + inc).toFixed(4)}）`,
+                            dual: ubDual, allow: inc, saving: Math.abs(ubDual) * inc
+                        });
+                    }
+                }
+            });
+            (result.recipe || []).forEach(r => {
+                if (Number(r['结果%']) <= 0.0001) return;
+                if (r['基状态'] === '固定') return;
+                const lbDual = Number(r['下限影子价格']) || 0;
+                const ubDual = Number(r['上限影子价格']) || 0;
+                if (lbDual > 1e-4) {
+                    const dec = Number(r['下限允许减少']);
+                    if (Number.isFinite(dec) && dec > 1e-9) {
+                        candidates.push({
+                            type: '原料',
+                            name: r['原料名称'],
+                            action: `放宽用量下限（降低）${dec} 个百分点`,
+                            dual: lbDual, allow: dec, saving: lbDual * dec
+                        });
+                    }
+                }
+                if (ubDual < -1e-4) {
+                    const inc = Number(r['上限允许增加']);
+                    if (Number.isFinite(inc) && inc > 1e-9) {
+                        candidates.push({
+                            type: '原料',
+                            name: r['原料名称'],
+                            action: `放宽用量上限（提高）${inc} 个百分点`,
+                            dual: ubDual, allow: inc, saving: Math.abs(ubDual) * inc
+                        });
+                    }
+                }
+            });
+            candidates.sort((a, b) => b.saving - a.saving);
+            return candidates;
+        }
+
         function getInstantReply(userMsg) {
             if (!lastSolveResult) return null;
             const q = userMsg.toLowerCase();
 
-            if (q.includes('降本') || q.includes('降低成本') || q.includes('优先调整') || q.includes('进一步')) {
-                let reply = "**💡 降本建议（基于精确灵敏度计算）：**\n\n";
-                if (lastSolveResult.status !== "success") return "模型当前不可行，无法提供降本建议。请先解决可行性问题。";
-
-                let topNut = (lastSolveResult.nutrients || []).filter(n => {
-                    return Math.abs(Number(n['下界影子价格'])) > 0.1 || Math.abs(Number(n['上界影子价格'])) > 0.1;
-                }).sort((a, b) => {
-                    let maxA = Math.max(Math.abs(Number(a['下界影子价格'])), Math.abs(Number(a['上界影子价格'])));
-                    let maxB = Math.max(Math.abs(Number(b['下界影子价格'])), Math.abs(Number(b['上界影子价格'])));
-                    return maxB - maxA;
-                })[0];
-
-                if (topNut) {
-                    let lbDual = Number(topNut['下界影子价格']);
-                    let ubDual = Number(topNut['上界影子价格']);
-                    if (Math.abs(lbDual) > Math.abs(ubDual)) {
-                        reply += `- **放宽营养素限制**：当前成本主要受限于 **${topNut['营养素']}** 的下限（影子价格：${lbDual}）。若将其下限放宽 1 单位，成本可**降低 ${lbDual}** 元/吨。\n`;
-                    } else {
-                        reply += `- **放宽营养素限制**：当前成本主要受限于 **${topNut['营养素']}** 的上限（影子价格：${ubDual}）。若将其上限提升 1 单位，成本可**降低 ${Math.abs(ubDual)}** 元/吨。\n`;
-                    }
-                } else {
-                    reply += `- 当前无强约束卡脖子（所有影子价格接近 0），配方已达极值，通过调整营养素限制很难再降本。\n`;
+            // ✅ 「配方是否最佳/最全/正确」专项本地回复（严格降序）
+            if (q.includes('配方是否最佳') || q.includes('配方是否最全') || q.includes('配方是否正确') || q.includes('配方对不对') || q.includes('配方是否最优')) {
+                if (lastSolveResult.status !== "success") {
+                    return "当前模型不可行，无法判断配方是否最佳。请先解决可行性问题。";
                 }
+                let reply = "**✅ 结论：现有约束下已最优**\n\n";
+                reply += `- 总成本：**${lastSolveResult.total_cost} 元/吨**。\n`;
+                reply += "- 所有进入配方的原料递减成本均为 0（固定项除外），所有营养指标均满足上下限。\n";
+                reply += "- 最优 ≠ 无降本空间：降本只能通过**放宽约束**实现，不能在现有约束内继续优化。\n\n";
 
-                let potentialIngs = (lastSolveResult.recipe || []).filter(r => Number(r['结果%']) <= 0 && r['价格上限'] !== '-' && r['价格上限'] !== '∞' && r['价格上限'] !== '≈∞');
-                if (potentialIngs.length > 0) {
-                    potentialIngs.sort((a,b) => Number(a['价格上限']) - Number(b['价格上限']));
-                    reply += `- **引入替代原料**：以下原料当前未进入配方，若降价即可替代降本：\n`;
-                    potentialIngs.slice(0, 3).forEach(ing => {
-                        reply += `  - **${ing['原料名称']}**：需降价至 **${ing['价格上限']}** 元以下。\n`;
+                reply += "**🌾 配方构成：**\n";
+                const activeIngs = (lastSolveResult.recipe || []).filter(r => Number(r['结果%']) > 0.0001);
+                activeIngs.sort((a, b) => Number(b['结果%']) - Number(a['结果%']));
+                activeIngs.forEach(r => {
+                    let note = '';
+                    if (r['基状态'] === '在下界') note = '（用量下界）';
+                    else if (r['基状态'] === '在上界') note = '（用量上界）';
+                    else if (r['基状态'] === '固定') note = '（固定）';
+                    else note = '（基）';
+                    reply += `- ${r['原料名称']}：${r['结果%']}%${note}\n`;
+                });
+                reply += "\n";
+
+                reply += "**📈 核心紧约束：**\n";
+                const tightNuts = (lastSolveResult.nutrients || []).filter(n => {
+                    return Math.abs(Number(n['下界影子价格'])) > 1e-4 || Math.abs(Number(n['上界影子价格'])) > 1e-4;
+                });
+                if (tightNuts.length > 0) {
+                    tightNuts.forEach(n => {
+                        const lbDual = Number(n['下界影子价格']) || 0;
+                        const ubDual = Number(n['上界影子价格']) || 0;
+                        if (Math.abs(lbDual) > 1e-4) {
+                            const dec = Number(n['下界允许减少']);
+                            const save = Number.isFinite(dec) ? (Math.abs(lbDual) * dec).toFixed(2) : '?';
+                            reply += `- **${n['营养素']}**（紧下界，当前 ${n['结果']} = 下限 ${n['下限']}）：下界影价 ${lbDual}，下界允许减少 ${n['下界允许减少']}，降低下限可降本，理论最大降本 ≈ **${save} 元/吨**。\n`;
+                        }
+                        if (Math.abs(ubDual) > 1e-4) {
+                            reply += `- **${n['营养素']}**（紧上界，当前 ${n['结果']} = 上限 ${n['上限']}）：上界影价 ${ubDual}，上界允许增加 ${n['上界允许增加']}，提高上限可降本。\n`;
+                        }
                     });
+                } else {
+                    reply += "- 无紧约束营养素。\n";
                 }
+                reply += "\n";
+
+                reply += "**💰 降本路径（按理论降本额严格降序）：**\n";
+                reply += "> ⚠️ 以下均为“影子价格 × 允许幅度”的理论最大值；实际调整后需重新求解验证。\n\n";
+                const candidates = buildCostReductionCandidates(lastSolveResult);
+                if (candidates.length > 0) {
+                    candidates.forEach((c, i) => {
+                        reply += `${i + 1}. **[${c.type}] ${c.name}**：${c.action}；影价 ${c.dual.toFixed(4)}，理论最大降本 ≈ **${c.saving.toFixed(2)} 元/吨**。\n`;
+                    });
+                } else {
+                    reply += "- 当前无约束可转化为降本空间。\n";
+                }
+
+                reply += "\n**⚠️ 风险与建议：**\n";
+                reply += "- **放宽用量下限 ≠ 配方中该原料用量归零**：放宽后最优用量可能下降，但具体数值需重新求解确认，不能直接写成“3%→0%”。\n";
+                reply += "- 大幅放宽原料下限属结构性调整，需重新评估诱食性、必需脂肪酸、矿物质与维生素平衡。\n";
+                reply += "- 提高某些原料上限有理论降本空间，但需关注霉菌毒素风险与氨基酸平衡。\n";
+
+                const negligible = candidates.filter(c => c.saving < 10);
+                if (negligible.length > 0) {
+                    reply += `- 以下条目理论降本额很小（<10 元/吨），实际意义有限：${negligible.map(c => `${c.type}-${c.name}（${c.saving.toFixed(2)} 元/吨）`).join('、')}。\n`;
+                }
+                reply += "- **重要区分**：若某约束的『允许增加/减少』显示为 ∞，说明它不是瓶颈；只有有限且影价不为 0 时才有挖潜空间。\n";
                 return reply;
             }
 
-            if (q.includes('影子价格')) {
+            if (q.includes('降本') || q.includes('降低成本') || q.includes('优先调整') || q.includes('进一步') || q.includes('降本具体路径')) {
+                if (lastSolveResult.status !== "success") return "模型当前不可行，无法提供降本建议。请先解决可行性问题。";
+
+                let reply = "**💡 降本建议（基于精确灵敏度计算，按理论降本额严格降序）：**\n\n";
+                reply += "> ⚠️ 提示：当前解在给定约束下**已是最优**。以下建议仅在**放宽约束**时才可能进一步降本。\n\n";
+
+                const candidates = buildCostReductionCandidates(lastSolveResult);
+                if (candidates.length > 0) {
+                    candidates.forEach((c, i) => {
+                        reply += `${i + 1}. **[${c.type}] ${c.name}**：${c.action}；影价 ${c.dual.toFixed(4)}，理论最大降本 ≈ **${c.saving.toFixed(2)} 元/吨**。\n`;
+                    });
+                    reply += `\n> 注：以上为当前基不变、在允许范围内的理论最大值；若放宽幅度超出允许范围，需重新求解。\n`;
+                } else {
+                    reply += `- 当前无强约束卡脖子，配方已达极值，通过调整约束很难再降本。\n`;
+                }
+
+                // ✅ 修复 3：用“价格下限”字段，按价格下限排序；无有效降价空间时整段省略
+                const potentialIngs = (lastSolveResult.recipe || []).filter(r => {
+                    if (Number(r['结果%']) > 0.0001) return false;
+                    if (r['基状态'] === '固定') return false;
+                    if (Number(r['递减成本']) <= 1e-4) return false;
+                    return r['价格下限'] !== '-' && r['价格下限'] !== '-∞' && r['价格下限'] !== '-≈∞';
+                });
+                if (potentialIngs.length > 0) {
+                    potentialIngs.sort((a, b) => Number(a['价格下限']) - Number(b['价格下限']));
+                    reply += `\n**未进入配方的原料替代潜力（价格需降至"价格下限"以下才可能进入）：**\n`;
+                    potentialIngs.slice(0, 3).forEach(ing => {
+                        reply += `- **${ing['原料名称']}**：当前价格 ${ing['当前价格']}，若降至 **${formatPrice(ing['价格下限'])}** 元以下，最优基可能改变。\n`;
+                    });
+                }
+                reply += `\n> 📌 注：若原料价格跌出其“价格变动区间”，最优基会改变，需重新求解。\n`;
+                return reply;
+            }
+
+            if (q.includes('影子价格') || q.includes('解释核心影价')) {
                 let reply = "**💡 影子价格通俗解释：**\n\n";
                 reply += "影子价格代表了**“卡脖子”约束的破解价值**。\n";
                 let exampleNut = (lastSolveResult.nutrients || []).find(n => Math.abs(Number(n['下界影子价格'])) > 0.1);
                 if (exampleNut) {
                     let dual = Number(exampleNut['下界影子价格']);
                     reply += `- 举例：当前配方中，**${exampleNut['营养素']}** 的下限卡住了成本，其影子价格为 **${dual}**。\n`;
-                    reply += `- 这意味着，如果你能通过调整配方或添加剂，把该营养素的**下限标准放宽 1 个单位**，总成本就能**下降 ${dual} 元**。\n`;
-                    reply += `- 如果影子价格为 0，说明该指标未卡死，放宽它不会省钱。`;
-                } else {
-                    reply += "- 当前配方中，主要营养指标均未达到卡脖子状态（影子价格接近 0），因此放宽或收紧指标对成本影响极小。";
+                    reply += `- 这意味着，如果你能通过调整配方或添加剂，把该营养素的**下限标准放宽（降低）** 1 个单位，总成本就能**下降 ${Math.abs(dual)} 元**。\n`;
                 }
+                let exampleIngUb = (lastSolveResult.recipe || []).find(r => Number(r['上限影子价格']) < -0.1);
+                if (exampleIngUb) {
+                    reply += `- 原料上界影价也可为负：例如 **${exampleIngUb['原料名称']}** 的上界影价为 ${exampleIngUb['上限影子价格']}，表示**提高其用量上限**可降本。\n`;
+                }
+                reply += `- 影子价格为 0 的指标未卡死，放宽它不会省钱。`;
                 return reply;
             }
 
-            if (q.includes('为0') || q.includes('为零') || q.includes('没用')) {
-                let zeroIngs = (lastSolveResult.recipe || []).filter(r => Number(r['结果%']) <= 0 && Number(r['递减成本']) > 0);
-                if (zeroIngs.length > 0) {
-                    let reply = "**💡 为何这些原料用量为 0？**\n\n";
-                    reply += "因为它们的**性价比不够高**（递减成本 > 0），在当前限制下强行使用会增加成本：\n";
-                    zeroIngs.slice(0, 5).forEach(ing => {
-                        reply += `- **${ing['原料名称']}**：需降价至 **${ing['价格上限']}** 元以下，或者提升其营养价值，才能进入配方。\n`;
-                    });
-                    return reply;
+            if (q.includes('上界影价') || q.includes('原料上界') || q.includes('上限影子')) {
+                if (lastSolveResult.status !== "success") return "模型不可行，无法分析。";
+                const items = [];
+                (lastSolveResult.recipe || []).forEach(r => {
+                    if (Number(r['结果%']) <= 0.0001) return;
+                    const ubDual = Number(r['上限影子价格']) || 0;
+                    if (ubDual < -1e-4) {
+                        const inc = Number(r['上限允许增加']);
+                        const saving = Number.isFinite(inc) ? Math.abs(ubDual) * inc : null;
+                        items.push({ name: r['原料名称'], ubDual, inc, saving, basis: r['基状态'] });
+                    }
+                });
+                if (items.length === 0) {
+                    return "当前配方中进入的原料，其用量上限影子价格均非负或接近 0，无“提高上限降本”的空间。";
                 }
-                return "当前所有允许使用的原料均已分配了用量。未使用的原料价格过高或营养价值低，被系统自动淘汰。";
+                items.sort((a, b) => (b.saving || 0) - (a.saving || 0));
+                let reply = "**🔺 原料上界影子价格与放宽降本（按理论降本额严格降序）：**\n\n";
+                items.forEach((it, i) => {
+                    reply += `${i + 1}. **${it.name}**（基状态：${it.basis}）：上界影价 ${it.ubDual.toFixed(4)}，上限允许增加 ${Number.isFinite(it.inc) ? it.inc : '-'}；理论最大降本 ≈ **${it.saving != null ? it.saving.toFixed(2) : '?'} 元/吨**。\n`;
+                });
+                reply += "\n> 注：上界影价为负，表示提高上限可降本；放宽上限 ≠ 用量归零。\n";
+                return reply;
             }
 
-            if (q.includes('不可行') || q.includes('修复')) {
-                if (lastSolveResult.status === "success") {
-                    return "当前模型是**可行**的，并且已找到最优解，无需修复。";
-                }
-                let info = lastSolveResult.infeasible_info || {};
-                let conflicts = info.conflicts || [];
-                if (conflicts.length > 0) {
-                    let reply = "**💡 不可行修复顺序建议：**\n\n";
-                    reply += "系统检测到以下约束互相冲突（对偶射线乘子非零）：\n";
-                    conflicts.forEach(c => {
-                        reply += `- [${c['类型']}] **${c['名称']}** (${c['约束侧']}): ${c['诊断']}\n`;
+            if (q.includes('用量边界') || q.includes('价格区间') || q.includes('价格变动区间')) {
+                if (lastSolveResult.status !== "success") return "模型不可行，无法分析。";
+                let reply = "**📌 用量边界 vs 价格变动区间（两者不同，不可混用）：**\n\n";
+                reply += "**① 用量边界**：描述原料在配方中的实际用量是否紧贴其用量上下限。\n";
+                const bound = (lastSolveResult.recipe || []).filter(r => {
+                    const bs = r['基状态'] || '';
+                    return bs === '在下界' || bs === '在上界' || bs === '双重紧' || bs === '固定';
+                });
+                if (bound.length) {
+                    bound.forEach(r => {
+                        reply += `- ${r['原料名称']}：用量 ${r['结果%']}%，基状态「${r['基状态']}」。\n`;
                     });
-                    reply += "\n**建议优先尝试：**\n1. 放宽上述营养素的上/下限。\n2. 提高相关原料的用量上限或降低下限。";
-                    return reply;
+                } else {
+                    reply += "- 当前无原料紧贴用量上下界。\n";
                 }
-                return "模型不可行，但未能获取具体冲突项。请检查原料的用量上下限是否矛盾，或营养素的范围是否过于苛刻。";
+                reply += "\n**② 价格变动区间**：在此区间内价格变化不改变最优基/配方构成，但总成本会随价格线性变化。\n";
+                const active = (lastSolveResult.recipe || []).filter(r => Number(r['结果%']) > 0.0001 && r['基状态'] !== '固定');
+                if (active.length) {
+                    active.forEach(r => {
+                        reply += `- ${r['原料名称']}：当前价格 ${r['当前价格']}，允许区间 [${formatPrice(r['价格下限'])}, ${formatPrice(r['价格上限'])}]。\n`;
+                    });
+                } else {
+                    reply += "- 无进入配方的非固定用量原料。\n";
+                }
+                reply += "\n> ⚠️ 两者不可混用：价格变动不会改变用量边界状态，用量边界变化也不等同于价格区间。\n";
+                return reply;
+            }
+
+            if (q.includes('不可行') || q.includes('怎么修') || q.includes('修复')) {
+                if (lastSolveResult.status === "success") {
+                    return "当前模型可行且已求得最优解，无需修复。";
+                }
+                const conflicts = (lastSolveResult.infeasible_info && lastSolveResult.infeasible_info.conflicts) || [];
+                if (!conflicts.length) return "未获取到具体冲突信息。建议先放宽可能过紧的营养素上下限，或放宽原料用量下限。";
+                let reply = "**🛠 不可行修复建议：**\n\n";
+                conflicts.forEach((c, i) => {
+                    reply += `${i + 1}. [${c['类型']}] **${c['名称']}** (${c['约束侧']})：${c['诊断']}，射线乘子 ${c['射线乘子']}。\n`;
+                });
+                reply += "\n> 建议按冲突列表中乘子绝对值较大的约束优先调整，每次调整后重新求解验证。\n";
+                return reply;
             }
 
             return null;
         }
 
-        async function fetchStream(url, body, chatDiv) {
-            const res = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder("utf-8");
-            let accumulatedText = "";
-            let buffer = "";
-
-            let isRendering = false;
-            const render = () => {
-                if (!isRendering) return;
-                chatDiv.innerHTML = marked.parse(accumulatedText) + '<span class="cursor-blink"></span>';
-                document.getElementById('aiContent').scrollTop = document.getElementById('aiContent').scrollHeight;
-                requestAnimationFrame(render);
-            };
-
-            isRendering = true;
-            requestAnimationFrame(render);
-
-            try {
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-
-                    buffer += decoder.decode(value, { stream: true });
-                    const lines = buffer.split('\n');
-                    buffer = lines.pop();
-
-                    for (const line of lines) {
-                        if (line.startsWith('data: ')) {
-                            const dataStr = line.slice(6).trim();
-                            if (dataStr === '[DONE]') continue;
-                            try {
-                                const data = JSON.parse(dataStr);
-                                if (data.error) throw new Error(data.error);
-                                if (data.content) {
-                                    accumulatedText += data.content;
-                                }
-                            } catch (e) {
-                                console.warn("忽略解析失败的 chunk", e);
-                            }
-                        }
-                    }
-                }
-            } finally {
-                isRendering = false;
-                reader.releaseLock();
-                chatDiv.innerHTML = marked.parse(accumulatedText);
-            }
-            return accumulatedText;
-        }
-
         async function sendAIChat() {
-            const inputEl = document.getElementById('aiInput');
-            const sendBtn = document.getElementById('aiSendBtn');
-            const content = document.getElementById('aiContent');
-            const userMsg = inputEl.value.trim();
-
-            if (!userMsg) return;
-            if (!lastSolveResult) { alert("请先运行计算，获取求解结果后再提问。"); return; }
-
-            inputEl.value = '';
-            setQuickQuestionsEnabled(false);
-
-            content.insertAdjacentHTML('beforeend', `<div class="chat-user">${escapeHtml(userMsg)}</div>`);
-
-            const chatDivId = `chat-ai-${Date.now()}`;
-            content.insertAdjacentHTML('beforeend', `<div class="chat-ai" id="${chatDivId}"></div>`);
-            const chatDiv = document.getElementById(chatDivId);
-            content.scrollTop = content.scrollHeight;
-
-            const localReply = getInstantReply(userMsg);
-            if (localReply) {
-                chatDiv.innerHTML = marked.parse(localReply);
-                setQuickQuestionsEnabled(true);
+            const input = document.getElementById('aiInput');
+            const btn = document.getElementById('aiSendBtn');
+            const msg = input.value.trim();
+            if (!msg) return;
+            if (!lastSolveResult) {
+                alert("请先运行计算再提问。");
                 return;
             }
 
-            inputEl.disabled = true;
-            sendBtn.disabled = true;
-            sendBtn.innerText = "思考中...";
+            const content = document.getElementById('aiContent');
+            const userDiv = document.createElement('div');
+            userDiv.className = 'chat-user';
+            userDiv.textContent = msg;
+            content.appendChild(userDiv);
+            input.value = '';
+
+            const aiDiv = document.createElement('div');
+            aiDiv.className = 'chat-ai';
+            aiDiv.innerHTML = '<span class="cursor-blink"></span>';
+            content.appendChild(aiDiv);
+            content.scrollTop = content.scrollHeight;
+
+            // 优先走本地即时回答（速度快、口径稳定）
+            const instant = getInstantReply(msg);
+            if (instant !== null) {
+                aiDiv.innerHTML = marked.parse(instant);
+                content.scrollTop = content.scrollHeight;
+                return;
+            }
+
+            btn.disabled = true;
+            setQuickQuestionsEnabled(false);
 
             try {
+                const apiKey = (document.getElementById('apiKeyInput').value || localStorage.getItem('deepseek_api_key') || '').trim();
+                if (!apiKey) {
+                    aiDiv.innerHTML = marked.parse("⚠️ 请先在底部输入 DeepSeek API Key 再提问。");
+                    return;
+                }
+
+                const detailMode = document.getElementById('detailMode').checked;
+                const systemPrompt = detailMode ? AI_CHAT_SYSTEM_PROMPT_DETAIL : AI_CHAT_SYSTEM_PROMPT_BRIEF;
+                const maxTokens = detailMode ? DETAIL_MAX_TOKENS : BRIEF_MAX_TOKENS;
+
                 const messages = [
-                    { role: "system", content: AI_CHAT_SYSTEM_PROMPT },
-                    { role: "user", content: coreContextPrompt + "\n问题：" + userMsg }
+                    { role: 'system', content: systemPrompt },
+                    { role: 'user', content: coreContextPrompt + "\n\n[用户问题] " + msg }
                 ];
 
-                // 获取前端输入的 API Key，如果用户没填则传 null
-                const customKey = document.getElementById('apiKeyInput').value.trim();
+                const res = await fetch('/api/ai-chat-stream', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        messages,
+                        api_key: apiKey,
+                        max_tokens: maxTokens
+                    })
+                });
 
-                await fetchStream('/api/ai-chat-stream', {
-                    messages: messages,
-                    api_key: customKey || null
-                }, chatDiv);
+                if (!res.body) {
+                    throw new Error("服务器未返回流式响应");
+                }
 
-                setQuickQuestionsEnabled(true);
-            } catch (err) {
-                chatDiv.innerHTML = `<div class="msg-box">❌ 发送失败：${escapeHtml(err.message)}</div>`;
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+                let markdown = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const parts = buffer.split('\n\n');
+                    buffer = parts.pop();
+                    for (const part of parts) {
+                        const line = part.trim();
+                        if (!line.startsWith('data: ')) continue;
+                        const dataStr = line.slice(6);
+                        if (dataStr === '[DONE]') continue;
+                        try {
+                            const data = JSON.parse(dataStr);
+                            if (data.error) {
+                                markdown += `\n\n⚠️ **错误**：${data.error}\n`;
+                                aiDiv.innerHTML = marked.parse(markdown);
+                                continue;
+                            }
+                            if (data.content) {
+                                markdown += data.content;
+                                aiDiv.innerHTML = marked.parse(markdown);
+                                content.scrollTop = content.scrollHeight;
+                            }
+                        } catch (e) {
+                            // 忽略不完整分片
+                        }
+                    }
+                }
+            } catch (e) {
+                aiDiv.innerHTML = marked.parse(`⚠️ 请求失败：${e.message}`);
             } finally {
-                inputEl.disabled = false;
-                sendBtn.disabled = false;
-                sendBtn.innerText = "发送";
-                inputEl.focus();
+                btn.disabled = false;
+                setQuickQuestionsEnabled(true);
                 content.scrollTop = content.scrollHeight;
             }
         }
@@ -1973,6 +2306,7 @@ HTML_CONTENT = r"""
 """
 
 
+# ================== 启动入口 ==================
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
